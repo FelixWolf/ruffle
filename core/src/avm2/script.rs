@@ -154,6 +154,17 @@ impl<'gc> TranslationUnit<'gc> {
         Rc::ptr_eq(&self.0.abc, &other.0.abc)
     }
 
+    /// Whether this belongs to an isolated movie. See [`crate::isolation`].
+    pub fn is_isolated(self) -> bool {
+        self.0.movie.is_isolated()
+    }
+
+    /// Whether this is part of the player's own library.
+    pub fn is_builtin(self) -> bool {
+        // Every other domain descends from that of the player's library.
+        self.0.domain.parent_domain().is_none()
+    }
+
     pub fn movie(self) -> Arc<SwfMovie> {
         self.0.movie.clone()
     }

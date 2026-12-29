@@ -1295,7 +1295,10 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         if let Some(fscommand) = fscommand::parse(&url) {
             fscommand::handle(fscommand, &target, self)?;
         } else {
-            self.context.navigator.navigate_to_url_normalized(
+            let isolated = crate::isolation::is_avm1_isolated(self);
+            crate::isolation::navigate(
+                self.context,
+                isolated,
                 &url.to_utf8_lossy(),
                 &target.to_utf8_lossy(),
                 None,
@@ -1441,7 +1444,10 @@ impl<'a, 'gc> Activation<'a, 'gc> {
             None => None,
         };
 
-        self.context.navigator.navigate_to_url_normalized(
+        let isolated = crate::isolation::is_avm1_isolated(self);
+        crate::isolation::navigate(
+            self.context,
+            isolated,
             &url.to_utf8_lossy(),
             &target.to_utf8_lossy(),
             vars,

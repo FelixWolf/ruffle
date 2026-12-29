@@ -142,6 +142,7 @@ pub use crate::avm2::object::regexp_object::{RegExpObject, RegExpObjectWeak, reg
 pub use crate::avm2::object::responder_object::{
     ResponderObject, ResponderObjectWeak, responder_allocator,
 };
+pub use crate::avm2::object::script_object::maybe_int_property;
 pub use crate::avm2::object::script_object::{
     ScriptObject, ScriptObjectData, ScriptObjectHandle, ScriptObjectWeak, ScriptObjectWrapper,
     get_dynamic_property, scriptobject_allocator,

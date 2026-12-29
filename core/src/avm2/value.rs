@@ -999,22 +999,37 @@ impl<'gc> Value<'gc> {
                         return object.get_property_local(multiname, activation);
                     }
 
-                    if let Some(bound_method) = object.get_bound_method(disp_id) {
-                        return Ok(bound_method.into());
+                    // References to builtin methods remember whether an isolated movie obtained
+                    // them, so these must not be mixed up with those of the host.
+                    let cached = object.get_bound_method(disp_id);
+                    if let Some(bound_method) = cached {
+                        let isolated = crate::isolation::principal_for_reference(
+                            bound_method.executable().as_method(),
+                            activation,
+                        )
+                        .is_some();
+                        if isolated == bound_method.isolated_by().is_some() {
+                            return Ok(bound_method.into());
+                        }
                     }
 
                     let bound_method = vtable
-                        .make_bound_method(activation.context, *self, disp_id)
+                        .make_bound_method(activation, *self, disp_id)
                         .expect("Method should exist");
 
                     // TODO: Bound methods should be cached on the Method in a
                     // WeakKeyHashMap<Value, FunctionObject>, not on the Object
-                    object.install_bound_method(activation.gc(), disp_id, bound_method);
+                    if cached.is_none()
+                        && (bound_method.isolated_by().is_none()
+                            || crate::isolation::is_owned_by_isolated(object))
+                    {
+                        object.install_bound_method(activation.gc(), disp_id, bound_method);
+                    }
 
                     Ok(bound_method.into())
                 } else {
                     let bound_method = vtable
-                        .make_bound_method(activation.context, *self, disp_id)
+                        .make_bound_method(activation, *self, disp_id)
                         .expect("Method should exist");
 
                     // TODO: Bound methods should be cached on the Method in a
@@ -1325,6 +1340,7 @@ impl<'gc> Value<'gc> {
         // WeakKeyHashMap<Value, FunctionObject>, not on the Object
         if let Some(object) = self.as_object()
             && let Some(bound_method) = object.get_bound_method(id)
+            && bound_method.isolated_by().is_none()
         {
             return bound_method.call(activation, *self, arguments);
         }
@@ -1351,7 +1367,9 @@ impl<'gc> Value<'gc> {
         // TODO: Bound methods should be cached on the Method in a
         // WeakKeyHashMap<Value, FunctionObject>, not on the Object
         if let Some(object) = self.as_object() {
-            object.install_bound_method(activation.gc(), id, bound_method);
+            if object.get_bound_method(id).is_none() {
+                object.install_bound_method(activation.gc(), id, bound_method);
+            }
         }
 
         bound_method.call(activation, *self, arguments)

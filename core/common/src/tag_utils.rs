@@ -55,6 +55,9 @@ pub struct SwfMovie {
     /// It absolutely cannot be changed after constructing
     /// the object in order to ensure proper sandboxing.
     sandbox_type: SandboxType,
+
+    /// Whether this movie is kept from accessing the movie that hosts it, and the web page.
+    is_isolated: bool,
 }
 
 impl SwfMovie {
@@ -77,6 +80,7 @@ impl SwfMovie {
             force_avm1: false,
             is_from_bytes: false,
             sandbox_type,
+            is_isolated: false,
         }
     }
 
@@ -106,6 +110,7 @@ impl SwfMovie {
             force_avm1: false,
             is_from_bytes: false,
             sandbox_type,
+            is_isolated: false,
         }
     }
 
@@ -133,6 +138,7 @@ impl SwfMovie {
             force_avm1: false,
             is_from_bytes: false,
             sandbox_type,
+            is_isolated: false,
         }
     }
 
@@ -158,6 +164,7 @@ impl SwfMovie {
             force_avm1: false,
             is_from_bytes: false,
             sandbox_type,
+            is_isolated: false,
         }
     }
 
@@ -195,6 +202,7 @@ impl SwfMovie {
             force_avm1: false,
             is_from_bytes: load_bytes_info.is_some(),
             sandbox_type,
+            is_isolated: false,
         };
         movie.append_parameters_from_url();
         Ok(movie)
@@ -225,6 +233,7 @@ impl SwfMovie {
             force_avm1: false,
             is_from_bytes,
             sandbox_type,
+            is_isolated: false,
         };
         movie.append_parameters_from_url();
         movie
@@ -288,6 +297,16 @@ impl SwfMovie {
 
     pub fn set_force_avm1(&mut self) {
         self.force_avm1 = true;
+    }
+
+    /// Whether this movie is kept from accessing the movie that hosts it, and the web page.
+    pub fn is_isolated(&self) -> bool {
+        self.is_isolated
+    }
+
+    /// Has to be decided before the movie runs or is shared.
+    pub fn set_isolated(&mut self, isolated: bool) {
+        self.is_isolated = isolated;
     }
 
     pub fn is_from_bytes(&self) -> bool {

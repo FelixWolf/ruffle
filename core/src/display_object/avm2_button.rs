@@ -145,8 +145,7 @@ impl<'gc> Avm2Button<'gc> {
         ))
     }
 
-    pub fn empty_button(context: &mut UpdateContext<'gc>) -> Self {
-        let movie = context.root_swf.clone();
+    pub fn empty_button(context: &mut UpdateContext<'gc>, movie: Arc<SwfMovie>) -> Self {
         let button_record = swf::Button {
             id: 0,
             is_track_as_menu: false,

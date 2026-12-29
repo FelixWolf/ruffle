@@ -35,6 +35,11 @@ pub fn serialize_value<'gc>(
         Value::Integer(i) if amf_version == AMFVersion::AMF0 => AmfValue::Number(i as f64),
         Value::Integer(i) => AmfValue::Integer(i),
         Value::String(s) => AmfValue::String(s.to_string()),
+        Value::Object(o)
+            if activation.isolated_by().is_some() && !crate::isolation::is_visible(o) =>
+        {
+            AmfValue::Undefined
+        }
         Value::Object(o) => {
             if o.as_function_object().is_some() {
                 // NOTE: `FunctionObject`-valued keys are skipped during

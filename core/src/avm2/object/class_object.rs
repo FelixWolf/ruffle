@@ -511,12 +511,15 @@ impl<'gc> ClassObject<'gc> {
             }
             Some(Property::Method { disp_id }) => {
                 let full_method = self.instance_vtable().get_full_method(disp_id).unwrap();
-                let callee = FunctionObject::from_method(
+                let isolated_by =
+                    crate::isolation::principal_for_reference(full_method.method, activation);
+                let callee = FunctionObject::from_method_isolated(
                     activation.context,
                     full_method.method,
                     full_method.scope(),
                     Some(receiver.into()),
                     full_method.super_class_obj,
+                    isolated_by,
                 );
 
                 Ok(callee.into())

@@ -571,12 +571,21 @@ impl<'gc> VTable<'gc> {
     /// to this method is not Value::Null or Value::Undefined.
     pub fn make_bound_method(
         self,
-        context: &mut UpdateContext<'gc>,
+        activation: &mut Activation<'_, 'gc>,
         receiver: Value<'gc>,
         disp_id: usize,
     ) -> Option<FunctionObject<'gc>> {
-        self.get_full_method(disp_id)
-            .map(|method| Self::bind_method(context, receiver, method))
+        self.get_full_method(disp_id).map(|method| {
+            let isolated_by = crate::isolation::principal_for_reference(method.method, activation);
+            FunctionObject::from_method_isolated(
+                activation.context,
+                method.method,
+                method.scope(),
+                Some(receiver),
+                method.super_class_obj,
+                isolated_by,
+            )
+        })
     }
 
     /// Bind an instance method to a receiver, allowing it to be used as a value. See `VTable::make_bound_method`

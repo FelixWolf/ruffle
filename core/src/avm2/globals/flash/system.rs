@@ -21,6 +21,11 @@ pub fn fscommand<'gc>(
     _this: Value<'gc>,
     args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
+    if activation.isolated_by().is_some() {
+        tracing::warn!("Ignoring FSCommand of an isolated movie");
+        return Ok(Value::Undefined);
+    }
+
     let command = args.get_string(activation, 0);
     let args = args.get_string(activation, 1);
 

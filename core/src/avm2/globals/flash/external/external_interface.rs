@@ -10,8 +10,8 @@ pub fn call<'gc>(
     _this: Value<'gc>,
     args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    let name = args.get_string(activation, 0);
     check_available(activation)?;
+    let name = args.get_string(activation, 0);
 
     let external_args = args
         .iter()
@@ -25,8 +25,13 @@ pub fn call<'gc>(
     Ok(result.into_avm2(activation.context))
 }
 
+/// Isolated movies must not reach the web page, nor replace the functions the host offers to it.
+fn is_available(activation: &Activation<'_, '_>) -> bool {
+    activation.isolated_by().is_none() && activation.context.external_interface.available()
+}
+
 fn check_available<'gc>(activation: &mut Activation<'_, 'gc>) -> Result<(), Error<'gc>> {
-    if !activation.context.external_interface.available() {
+    if !is_available(activation) {
         return Err(make_error_2067(activation));
     }
     Ok(())
@@ -37,7 +42,7 @@ pub fn get_available<'gc>(
     _this: Value<'gc>,
     _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    Ok(activation.context.external_interface.available().into())
+    Ok(is_available(activation).into())
 }
 
 pub fn add_callback<'gc>(
@@ -45,10 +50,10 @@ pub fn add_callback<'gc>(
     _this: Value<'gc>,
     args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
+    check_available(activation)?;
+
     let name = args.get_string(activation, 0);
     let callback = args.try_get_function(1);
-
-    check_available(activation)?;
 
     if let Some(method) = callback {
         activation

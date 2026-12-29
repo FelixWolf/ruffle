@@ -245,6 +245,11 @@ impl<'gc> AvmSerializer<'gc> {
             Value::Number(n) => JsonValue::from(n),
             Value::Bool(b) => JsonValue::from(b),
             Value::String(s) => JsonValue::from(s.to_utf8_lossy().deref()),
+            Value::Object(obj)
+                if activation.isolated_by().is_some() && !crate::isolation::is_visible(obj) =>
+            {
+                JsonValue::Null
+            }
             Value::Object(obj) => {
                 if self.obj_stack.contains(&obj) {
                     return Err(make_error_1129(activation));

@@ -32,8 +32,7 @@ pub fn loader_allocator<'gc>(
 ) -> Result<Object<'gc>, Error<'gc>> {
     // Loader does not have an associated `Character` variant, and can never be
     // instantiated from the timeline.
-    let display_object =
-        LoaderDisplay::empty(activation, activation.context.root_swf.clone()).into();
+    let display_object = LoaderDisplay::empty(activation, activation.isolated_by_or_root()).into();
     let loader = initialize_for_allocator(activation.context, display_object, class);
 
     // Note that the initialization of `_contentLoaderInfo` is intentionally done here,
@@ -125,6 +124,7 @@ pub fn load<'gc>(
                 .caller_domain()
                 .expect("Missing caller domain in Loader.load"),
             load_bytes_info: None,
+            loader_isolated: activation.isolated_by().is_some(),
         },
     );
     activation.context.navigator.spawn_future(future);
@@ -230,6 +230,11 @@ pub fn request_from_url_request<'gc>(
     let mut request = Request::request(method, url.to_string(), body);
     request.set_headers(string_headers);
 
+    // Only movies that belong to the web page may send the cookies of its site.
+    request.set_with_credentials(
+        activation.isolated_by().is_none() && crate::isolation::is_active(activation.context),
+    );
+
     Ok(request)
 }
 
@@ -292,6 +297,7 @@ pub fn load_bytes<'gc>(
             load_bytes_info: Some(LoadBytesInfo {
                 loader_sandbox_type,
             }),
+            loader_isolated: activation.isolated_by().is_some(),
         },
     ) {
         return Err(Error::rust_error(

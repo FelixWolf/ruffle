@@ -30,6 +30,7 @@ mod frame_lifecycle;
 pub mod fte;
 mod html;
 mod input;
+mod isolation;
 mod library;
 pub mod limits;
 pub mod loader;

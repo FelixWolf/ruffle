@@ -179,7 +179,10 @@ fn send<'gc>(
         );
     }
 
-    activation.context.navigator.navigate_to_url(
+    let isolated = crate::isolation::is_avm1_isolated(activation);
+    crate::isolation::navigate(
+        activation.context,
+        isolated,
         &url.to_utf8_lossy(),
         &window.to_utf8_lossy(),
         Some((method, form_values)),

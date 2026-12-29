@@ -25,6 +25,11 @@ pub fn handle<'gc>(
     args: &WStr,
     activation: &mut Activation<'_, 'gc>,
 ) -> Result<(), Error<'gc>> {
+    if crate::isolation::is_avm1_isolated(activation) {
+        avm_warn!(activation, "Ignoring FSCommand of an isolated movie");
+        return Ok(());
+    }
+
     let command = command.to_utf8_lossy();
     let args = args.to_utf8_lossy();
 

@@ -12,8 +12,7 @@ use crate::avm2::globals::{
     SystemClassDefs, SystemClasses, init_builtin_system_class_defs, init_builtin_system_classes,
     init_native_system_classes,
 };
-use crate::avm2::method::{Method, NativeMethodImpl};
-use crate::avm2::object::FunctionObject;
+use crate::avm2::method::NativeMethodImpl;
 use crate::avm2::scope::ScopeChain;
 use crate::avm2::script::{Script, TranslationUnit};
 use crate::avm2::stack::Stack;
@@ -89,12 +88,14 @@ pub use crate::avm2::call_stack::CallStack;
 pub use crate::avm2::class::Class;
 #[allow(unused)] // For debug_ui
 pub use crate::avm2::domain::{Domain, DomainPtr};
-pub use crate::avm2::error::Error;
+pub use crate::avm2::error::{Error, make_error_2070};
 pub use crate::avm2::flv::FlvValueAvm2Ext;
 pub use crate::avm2::function::FunctionArgs;
 pub use crate::avm2::globals::flash::ui::context_menu::make_context_menu_state;
+pub use crate::avm2::method::Method;
 pub use crate::avm2::multiname::Multiname;
 pub use crate::avm2::namespace::{CommonNamespaces, Namespace};
+pub use crate::avm2::object::FunctionObject;
 pub use crate::avm2::object::{
     ArrayObject, BitmapDataObject, ClassObject, EventObject, LoaderInfoObject, Object,
     SharedObjectObject, SoundChannelObject, Stage3DObject, StageObject, TObject,

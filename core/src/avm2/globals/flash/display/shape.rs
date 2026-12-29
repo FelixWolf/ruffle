@@ -13,7 +13,8 @@ pub fn shape_allocator<'gc>(
     class: ClassObject<'gc>,
     activation: &mut Activation<'_, 'gc>,
 ) -> Result<Object<'gc>, Error<'gc>> {
-    let display_object = Graphic::empty(activation.context).into();
+    let movie = activation.isolated_by_or_root();
+    let display_object = Graphic::empty(activation.context, movie).into();
 
     Ok(initialize_for_allocator(activation.context, display_object, class).into())
 }

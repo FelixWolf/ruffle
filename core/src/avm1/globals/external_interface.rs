@@ -49,12 +49,18 @@ pub fn create_class<'gc>(
     class
 }
 
+/// Isolated movies must not reach the web page, nor replace the functions the host offers to it.
+fn is_available(activation: &Activation<'_, '_>) -> bool {
+    !crate::isolation::is_avm1_isolated(activation)
+        && activation.context.external_interface.available()
+}
+
 pub fn get_available<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Object<'gc>,
     _args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
-    Ok(activation.context.external_interface.available().into())
+    Ok(is_available(activation).into())
 }
 
 pub fn add_callback<'gc>(
@@ -62,7 +68,7 @@ pub fn add_callback<'gc>(
     _this: Object<'gc>,
     args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
-    if !activation.context.external_interface.available() || args.len() < 3 {
+    if !is_available(activation) || args.len() < 3 {
         return Ok(false.into());
     }
 
@@ -89,7 +95,7 @@ pub fn call<'gc>(
     _this: Object<'gc>,
     args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
-    if !activation.context.external_interface.available() {
+    if !is_available(activation) {
         return Ok(Value::Null);
     }
 

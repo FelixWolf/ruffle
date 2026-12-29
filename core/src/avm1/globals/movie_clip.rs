@@ -1549,7 +1549,10 @@ pub fn get_url<'gc>(
         };
         let vars_method = method.map(|m| (m, activation.locals_into_form_values()));
 
-        activation.context.navigator.navigate_to_url_normalized(
+        let isolated = crate::isolation::is_avm1_isolated(activation);
+        crate::isolation::navigate(
+            activation.context,
+            isolated,
             &url.to_utf8_lossy(),
             &window.to_utf8_lossy(),
             vars_method,

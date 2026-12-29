@@ -6,6 +6,7 @@ use crate::avm2::object::{ClassObject, FunctionObject};
 use crate::avm2::scope::ScopeChain;
 use crate::avm2::traits::TraitKind;
 use crate::avm2::value::Value;
+use crate::isolation;
 use crate::string::WString;
 use gc_arena::{Collect, Gc};
 use std::borrow::Cow;
@@ -244,6 +245,11 @@ pub fn exec<'gc>(
 
     let caller_dxns = activation.default_xml_namespace();
 
+    let isolated_by = isolation::principal_for_call(method, callee, activation);
+    if isolated_by.is_some() {
+        isolation::check_receiver(activation, method, receiver)?;
+    }
+
     let ret = match method.method_kind() {
         MethodKind::Native { native_method, .. } => {
             let caller_domain = activation.caller_domain();
@@ -256,6 +262,7 @@ pub fn exec<'gc>(
                 caller_movie,
                 caller_dxns,
             );
+            activation.set_isolated_by(isolated_by);
 
             method.resolve_info(&mut activation)?;
 
@@ -298,6 +305,7 @@ pub fn exec<'gc>(
             // This used to be a one step called Activation::from_method,
             // but avoiding moving an Activation around helps perf
             let mut activation = Activation::from_nothing(activation.context);
+            activation.set_isolated_by(isolated_by);
             if let Err(e) = activation.init_from_method(
                 method,
                 scope,

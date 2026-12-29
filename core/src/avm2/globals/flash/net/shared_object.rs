@@ -52,7 +52,10 @@ pub fn get_local<'gc>(
         return Ok(Value::Null);
     }
 
-    let mut movie_url = if let Ok(url) = url::Url::parse(activation.context.root_swf.url()) {
+    // Isolated movies have their own storage, based on their own URL.
+    let isolated_by = activation.isolated_by().cloned();
+    let movie = isolated_by.as_ref().unwrap_or(activation.context.root_swf);
+    let mut movie_url = if let Ok(url) = url::Url::parse(movie.url()) {
         url
     } else {
         tracing::error!("SharedObject::get_local: Unable to parse movie URL");
@@ -132,7 +135,12 @@ pub fn get_local<'gc>(
     // Final SO path: foo.com/folder/game.swf/SOName
     // SOName may be a path containing slashes. In this case, prefix with # to mimic Flash Player behavior.
     let prefix = if name.contains('/') { "#" } else { "" };
-    let full_name = format!("{movie_host}/{local_path}/{prefix}{name}");
+    let storage = if isolated_by.is_some() {
+        "isolated/"
+    } else {
+        ""
+    };
+    let full_name = format!("{storage}{movie_host}/{local_path}/{prefix}{name}");
 
     // Avoid any paths with `..` to prevent SWFs from crawling the file system on desktop.
     // Flash will generally fail to save shared objects with a path component starting with `.`,

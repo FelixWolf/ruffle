@@ -946,6 +946,7 @@ pub fn draw<'gc>(
         let smoothing = args.get_bool(5);
 
         let source = args.get_object(activation, 0, "source")?;
+        crate::isolation::check_readable(activation, source)?;
 
         let source = if let Some(source_object) = source.as_display_object() {
             IBitmapDrawable::DisplayObject(source_object)
@@ -1019,6 +1020,7 @@ pub fn draw_with_quality<'gc>(
         let smoothing = args.get_bool(5);
 
         let source = args.get_object(activation, 0, "source")?;
+        crate::isolation::check_readable(activation, source)?;
 
         let source = if let Some(source_object) = source.as_display_object() {
             IBitmapDrawable::DisplayObject(source_object)

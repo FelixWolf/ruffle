@@ -81,7 +81,7 @@ impl<'gc> Graphic<'gc> {
     }
 
     /// Construct an empty `Graphic`.
-    pub fn empty(context: &mut UpdateContext<'gc>) -> Self {
+    pub fn empty(context: &mut UpdateContext<'gc>, movie: Arc<SwfMovie>) -> Self {
         let shared = GraphicShared {
             id: 0,
             shape_bounds: Default::default(),
@@ -99,7 +99,7 @@ impl<'gc> Graphic<'gc> {
                 },
                 shape: Vec::new(),
             },
-            movie: context.root_swf.clone(),
+            movie,
             scaled_handle: RefCell::new(TessellationCache::new()),
         };
 

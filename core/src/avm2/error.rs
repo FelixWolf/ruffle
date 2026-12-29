@@ -1133,6 +1133,18 @@ pub fn make_error_2136<'gc>(activation: &mut Activation<'_, 'gc>) -> Error<'gc> 
     make_error!(error(activation, error_message!(2136, ""), 2136))
 }
 
+#[inline(never)]
+#[cold]
+pub fn make_error_2070<'gc>(activation: &mut Activation<'_, 'gc>) -> Error<'gc> {
+    let caller = activation.caller_movie_or_root();
+    let owner = activation.context.root_swf.clone();
+    make_error!(security_error(
+        activation,
+        error_message!(2070, caller.url(), owner.url()),
+        2070
+    ))
+}
+
 make_error_fn!(make_error_2150, 2150, argument_error);
 make_error_fn!(make_error_2162, 2162, argument_error);
 

@@ -93,7 +93,10 @@ pub fn navigate_to_url<'gc>(
             let data = request.get_slot(url_request_slots::_DATA);
             let (url, vars) = parse_data(activation, &url, &data)?;
 
-            activation.context.navigator.navigate_to_url_normalized(
+            let isolated = activation.isolated_by().is_some();
+            crate::isolation::navigate(
+                activation.context,
+                isolated,
                 &url,
                 &target.to_utf8_lossy(),
                 Some((method, vars)),
@@ -114,6 +117,14 @@ pub fn register_class_alias<'gc>(
         .get_object(activation, 1, "classObject")?
         .as_class_object()
         .unwrap();
+
+    // Aliases are shared by all movies; don't let isolated ones redefine those of the host.
+    if activation.isolated_by().is_some()
+        && (name.is_empty() || activation.avm2().get_class_by_alias(name).is_some())
+    {
+        tracing::warn!("Isolated movie tried to redefine class alias {name}");
+        return Ok(Value::Undefined);
+    }
 
     activation.avm2().register_class_alias(name, class_object);
     Ok(Value::Undefined)

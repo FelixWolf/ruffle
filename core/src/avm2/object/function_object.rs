@@ -11,11 +11,13 @@ use crate::avm2::scope::ScopeChain;
 use crate::avm2::value::Value;
 use crate::context::UpdateContext;
 use crate::string::AvmString;
+use crate::tag_utils::SwfMovie;
 use core::fmt;
 use gc_arena::barrier::unlock;
 use gc_arena::{Collect, Gc, GcWeak, Mutation, lock::Lock};
 use ruffle_common::utils::HasPrefixField;
 use ruffle_macros::istr;
+use std::sync::Arc;
 
 /// An Object which can be called to execute its function code.
 #[derive(Collect, Clone, Copy)]
@@ -47,6 +49,10 @@ pub struct FunctionObjectData<'gc> {
 
     /// Attached prototype (note: not the same thing as base object's proto)
     prototype: Lock<Option<Object<'gc>>>,
+
+    /// The isolated movie that obtained this reference to a builtin function, if any.
+    /// See [`crate::isolation`].
+    isolated_by: Option<Arc<SwfMovie>>,
 }
 
 impl<'gc> FunctionObject<'gc> {
@@ -65,6 +71,25 @@ impl<'gc> FunctionObject<'gc> {
         receiver: Option<Value<'gc>>,
         bound_superclass_object: Option<ClassObject<'gc>>,
     ) -> FunctionObject<'gc> {
+        Self::from_method_isolated(
+            context,
+            method,
+            scope,
+            receiver,
+            bound_superclass_object,
+            None,
+        )
+    }
+
+    /// Like `from_method`, but the function always acts on behalf of the given isolated movie.
+    pub fn from_method_isolated(
+        context: &mut UpdateContext<'gc>,
+        method: Method<'gc>,
+        scope: ScopeChain<'gc>,
+        receiver: Option<Value<'gc>>,
+        bound_superclass_object: Option<ClassObject<'gc>>,
+        isolated_by: Option<Arc<SwfMovie>>,
+    ) -> FunctionObject<'gc> {
         let fn_class = context.avm2.classes().function;
         let exec = BoundMethod::from_method(method, scope, receiver, bound_superclass_object);
 
@@ -76,6 +101,7 @@ impl<'gc> FunctionObject<'gc> {
                 base: ScriptObjectData::new(fn_class),
                 exec,
                 prototype: Lock::new(Some(es3_proto)),
+                isolated_by,
             },
         ));
 
@@ -145,6 +171,10 @@ impl<'gc> FunctionObject<'gc> {
 
     pub fn set_prototype(&self, proto: Option<Object<'gc>>, mc: &Mutation<'gc>) {
         unlock!(Gc::write(mc, self.0), FunctionObjectData, prototype).set(proto);
+    }
+
+    pub fn isolated_by(self) -> Option<&'gc Arc<SwfMovie>> {
+        Gc::as_ref(self.0).isolated_by.as_ref()
     }
 
     pub fn executable(&self) -> &BoundMethod<'gc> {

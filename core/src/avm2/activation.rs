@@ -59,6 +59,15 @@ pub struct Activation<'a, 'gc: 'a> {
     /// is a bytecode method, the movie will instead be the movie that the bytecode method came from.
     caller_movie: Option<Arc<SwfMovie>>,
 
+    /// The isolated movie this activation acts on behalf of, if any.
+    ///
+    /// For builtin methods, this is inherited from the caller. See [`crate::isolation`].
+    isolated_by: Option<Arc<SwfMovie>>,
+
+    /// Whether this activation runs bytecode of an isolated movie, and thus must not get
+    /// to see objects of the host.
+    is_isolated_code: bool,
+
     /// The superclass of the class that yielded the currently executing method.
     ///
     /// This is used to maintain continuity when multiple methods supercall
@@ -136,6 +145,8 @@ impl<'a, 'gc> Activation<'a, 'gc> {
             outer: ScopeChain::new(context.avm2.stage_domain),
             caller_domain: None,
             caller_movie: None,
+            isolated_by: None,
+            is_isolated_code: false,
             bound_superclass_object: None,
             stack: StackFrame::empty(),
             scope_depth: context.avm2.scope_stack.len(),
@@ -160,6 +171,8 @@ impl<'a, 'gc> Activation<'a, 'gc> {
             outer: ScopeChain::new(context.avm2.stage_domain),
             caller_domain: Some(domain),
             caller_movie: None,
+            isolated_by: None,
+            is_isolated_code: false,
             bound_superclass_object: None,
             stack: StackFrame::empty(),
             scope_depth: context.avm2.scope_stack.len(),
@@ -351,6 +364,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         self.outer = outer;
         self.caller_domain = Some(outer.domain());
         self.caller_movie = Some(method.owner_movie());
+        self.is_isolated_code = method.translation_unit().is_isolated();
         self.bound_superclass_object = bound_superclass_object;
         self.stack = stack_frame;
         self.scope_depth = self.context.avm2.scope_stack.len();
@@ -369,6 +383,15 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         }
 
         // Create locals
+
+        // `this` is assumed not to be null; use the same replacement as for calls without
+        // a receiver.
+        let this = if self.is_isolated_code && matches!(crate::isolation::filter(this), Value::Null)
+        {
+            outer.get(0).map(|s| s.values()).unwrap_or(Value::Null)
+        } else {
+            this
+        };
         self.push_stack(this);
 
         // Statically verify all non-variadic, provided parameters.
@@ -446,6 +469,8 @@ impl<'a, 'gc> Activation<'a, 'gc> {
             outer,
             caller_domain,
             caller_movie,
+            isolated_by: None,
+            is_isolated_code: false,
             bound_superclass_object,
             stack: StackFrame::empty(),
             scope_depth: context.avm2.scope_stack.len(),
@@ -525,7 +550,29 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     /// Like `caller_movie()`, but returns the root movie if `caller_movie`
     /// is `None`. This matches what FP does in most cases.
     pub fn caller_movie_or_root(&self) -> Arc<SwfMovie> {
+        if let Some(isolated_by) = &self.isolated_by
+            && !self.caller_movie.as_ref().is_some_and(|m| m.is_isolated())
+        {
+            return isolated_by.clone();
+        }
         self.caller_movie().unwrap_or(self.context.root_swf.clone())
+    }
+
+    /// The isolated movie this activation acts on behalf of, if any.
+    #[inline]
+    pub fn isolated_by(&self) -> Option<&Arc<SwfMovie>> {
+        self.isolated_by.as_ref()
+    }
+
+    /// The movie that newly created display objects belong to, unless they come from a library.
+    pub fn isolated_by_or_root(&self) -> Arc<SwfMovie> {
+        self.isolated_by
+            .clone()
+            .unwrap_or_else(|| self.context.root_swf.clone())
+    }
+
+    pub fn set_isolated_by(&mut self, isolated_by: Option<Arc<SwfMovie>>) {
+        self.isolated_by = isolated_by;
     }
 
     /// Returns the global scope of this activation.
@@ -555,7 +602,11 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     /// Pushes a value onto the operand stack.
     #[inline(always)]
     pub fn push_stack(&self, value: impl Into<Value<'gc>>) {
-        self.stack.push(value.into());
+        let mut value = value.into();
+        if self.is_isolated_code {
+            value = crate::isolation::filter(value);
+        }
+        self.stack.push(value);
     }
 
     /// Pops a value off the operand stack.
@@ -1315,6 +1366,10 @@ impl<'a, 'gc> Activation<'a, 'gc> {
 
         let object = self.pop_stack().null_check(self, Some(&multiname))?;
 
+        if self.is_isolated_code && crate::isolation::is_shared_prototype(self, object) {
+            return Ok(());
+        }
+
         object.set_property(&multiname, value, self)?;
 
         Ok(())
@@ -1377,6 +1432,10 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         let multiname = multiname.fill_with_runtime_params(self)?;
         let object = self.pop_stack().null_check(self, Some(&multiname))?;
 
+        if self.is_isolated_code && crate::isolation::is_shared_prototype(self, object) {
+            return Ok(());
+        }
+
         object.set_property(&multiname, value, self)?;
 
         Ok(())
@@ -1389,6 +1448,10 @@ impl<'a, 'gc> Activation<'a, 'gc> {
 
         let object = self.pop_stack().null_check(self, Some(&multiname))?;
 
+        if self.is_isolated_code && crate::isolation::is_shared_prototype(self, object) {
+            return Ok(());
+        }
+
         object.init_property(&multiname, value, self)?;
 
         Ok(())
@@ -1399,6 +1462,10 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         if !multiname.has_lazy_component() {
             let object = self.pop_stack().null_check(self, Some(&multiname))?;
 
+            if self.is_isolated_code && crate::isolation::is_shared_prototype(self, object) {
+                self.push_stack(false);
+                return Ok(());
+            }
             let did_delete = object.delete_property(self, &multiname)?;
             self.push_stack(did_delete);
 
@@ -1443,6 +1510,10 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         let multiname = multiname.fill_with_runtime_params(self)?;
         let object = self.pop_stack().null_check(self, Some(&multiname))?;
 
+        if self.is_isolated_code && crate::isolation::is_shared_prototype(self, object) {
+            self.push_stack(false);
+            return Ok(());
+        }
         let did_delete = object.delete_property(self, &multiname)?;
 
         self.push_stack(did_delete);
@@ -1673,7 +1744,10 @@ impl<'a, 'gc> Activation<'a, 'gc> {
             .null_check(self, None)?
             .as_object()
             .expect("Cannot get_slot on primitive");
-        let value = object.get_slot(index);
+        let mut value = object.get_slot(index);
+        if self.is_isolated_code {
+            value = crate::isolation::filter(value);
+        }
 
         // We use `stack_top` instead of `pop_stack` and `push_stack` here
         // because it allows us to skip the extra bounds checks and stack pointer
@@ -1822,7 +1896,15 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     fn op_new_function(&mut self, method: Method<'gc>) -> Result<(), Error<'gc>> {
         let scope = self.create_scopechain();
 
-        let new_fn = FunctionObject::from_method(self.context, method, scope, None, None);
+        let isolated_by = crate::isolation::principal_for_reference(method, self);
+        let new_fn = FunctionObject::from_method_isolated(
+            self.context,
+            method,
+            scope,
+            None,
+            None,
+            isolated_by,
+        );
 
         self.push_stack(new_fn);
 

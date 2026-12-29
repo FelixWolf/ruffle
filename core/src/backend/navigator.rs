@@ -137,6 +137,11 @@ pub struct Request {
     /// to give us a consistent order - hopefully, no servers depend on
     /// the order of headers.
     headers: IndexMap<String, String>,
+
+    /// Whether credentials (such as cookies) may be sent along, if it's a request to the
+    /// site that the player is running on. That's off by default, as the content might not be
+    /// trusted by that site.
+    with_credentials: bool,
 }
 
 impl Request {
@@ -147,6 +152,7 @@ impl Request {
             method: NavigationMethod::Get,
             body: None,
             headers: Default::default(),
+            with_credentials: false,
         }
     }
 
@@ -157,6 +163,7 @@ impl Request {
             method: NavigationMethod::Post,
             body,
             headers: Default::default(),
+            with_credentials: false,
         }
     }
 
@@ -168,7 +175,16 @@ impl Request {
             method,
             body,
             headers: Default::default(),
+            with_credentials: false,
         }
+    }
+
+    pub fn with_credentials(&self) -> bool {
+        self.with_credentials
+    }
+
+    pub fn set_with_credentials(&mut self, with_credentials: bool) {
+        self.with_credentials = with_credentials;
     }
 
     /// Retrieve the URL of this request.

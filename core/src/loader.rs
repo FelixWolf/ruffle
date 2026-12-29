@@ -352,9 +352,15 @@ impl<'gc> LoadManager<'gc> {
                         let importer_movie = importer_movie.fetch(uc);
 
                         if matches!(content_type, ContentType::Swf) {
-                            let movie =
+                            let mut movie =
                                 SwfMovie::from_data(&body, url.clone(), Some(url.clone()), None)
                                     .expect("Could not load movie");
+                            movie.set_isolated(crate::isolation::should_isolate(
+                                uc,
+                                &url,
+                                false,
+                                importer_movie.movie().is_isolated(),
+                            ));
 
                             let movie = Arc::new(movie);
 
@@ -548,6 +554,9 @@ pub enum MovieLoaderVMData<'gc> {
         /// `Loader.loadBytes`.
         #[collect(require_static)]
         load_bytes_info: Option<LoadBytesInfo>,
+
+        /// Whether the movie is loaded by an isolated movie. See [`crate::isolation`].
+        loader_isolated: bool,
     },
 }
 
@@ -558,6 +567,28 @@ impl<'gc> MovieLoaderVMData<'gc> {
                 load_bytes_info, ..
             } => *load_bytes_info,
             _ => None,
+        }
+    }
+
+    /// The application domain that was explicitly requested for the movie, if any.
+    fn requested_domain(&self) -> Option<Avm2Domain<'gc>> {
+        use crate::avm2::globals::slots::flash_system_loader_context as loader_context_slots;
+
+        match self {
+            MovieLoaderVMData::Avm2 { context, .. } => context
+                .map(|o| o.get_slot(loader_context_slots::APPLICATION_DOMAIN))
+                .and_then(|v| v.as_object())
+                .and_then(|o| o.as_application_domain()),
+            _ => None,
+        }
+    }
+
+    fn loader_isolated(&self) -> bool {
+        match self {
+            MovieLoaderVMData::Avm1 { base_clip, .. } => base_clip.movie().is_isolated(),
+            MovieLoaderVMData::Avm2 {
+                loader_isolated, ..
+            } => *loader_isolated,
         }
     }
 }
@@ -1676,26 +1707,36 @@ impl<'gc> MovieLoader<'gc> {
             return Ok(());
         }
 
-        let domain = if let MovieLoaderVMData::Avm2 {
-            context,
-            default_domain,
-            ..
-        } = vm_data
-        {
-            use crate::avm2::globals::slots::flash_system_loader_context as loader_context_slots;
+        let loader_isolated = vm_data.loader_isolated();
+        // A movie that's loaded from bytes right into the domain of the host is meant to become
+        // a part of it, e.g. a shared library.
+        let untrusted_bytes = from_bytes
+            && !vm_data
+                .requested_domain()
+                .is_some_and(|domain| crate::isolation::is_host_domain(uc, domain));
+        let is_isolated =
+            crate::isolation::should_isolate(uc, &url, untrusted_bytes, loader_isolated);
 
-            context
-                .map(|o| o.get_slot(loader_context_slots::APPLICATION_DOMAIN))
-                .and_then(|v| v.as_object())
-                .and_then(|o| o.as_application_domain())
-                .unwrap_or_else(|| {
-                    let parent_domain = default_domain;
-                    Avm2Domain::movie_domain(uc, parent_domain)
-                })
+        let domain = if let MovieLoaderVMData::Avm2 { default_domain, .. } = vm_data {
+            vm_data
+                .requested_domain()
+                .unwrap_or_else(|| Avm2Domain::movie_domain(uc, default_domain))
         } else {
             // This is necessary when the MovieLoaderData is AVM1,
             // but loaded an AVM2 SWF (mixed AVM).
             uc.avm2.stage_domain()
+        };
+
+        // An isolated movie must not share its definitions with the host, and neither may use
+        // the definitions of the other.
+        let domain = if is_isolated
+            && sniffed_type == ContentType::Swf
+            && crate::isolation::is_host_domain(uc, domain)
+        {
+            let parent_domain = uc.avm2.playerglobals_domain();
+            Avm2Domain::movie_domain(uc, parent_domain)
+        } else {
+            domain
         };
 
         let movie = match sniffed_type {
@@ -1708,6 +1749,7 @@ impl<'gc> MovieLoader<'gc> {
                     // AVM1, regardless of what it declares in its header.
                     movie.set_force_avm1();
                 }
+                movie.set_isolated(is_isolated);
 
                 Arc::new(movie)
             }
@@ -1715,13 +1757,10 @@ impl<'gc> MovieLoader<'gc> {
                 let (width, height) =
                     ruffle_render::utils::decode_define_bits_jpeg_dimensions(data)
                         .unwrap_or((0, 0));
-                Arc::new(SwfMovie::from_loaded_image(
-                    url.clone(),
-                    from_bytes,
-                    length,
-                    width,
-                    height,
-                ))
+                let mut movie =
+                    SwfMovie::from_loaded_image(url.clone(), from_bytes, length, width, height);
+                movie.set_isolated(loader_isolated);
+                Arc::new(movie)
             }
             ContentType::Unknown => Arc::new(SwfMovie::error_movie(url.clone())),
         };
@@ -1857,6 +1896,14 @@ impl<'gc> MovieLoader<'gc> {
             }
             ContentType::Gif | ContentType::Jpeg | ContentType::JpegXr | ContentType::Png => {
                 let mut activation = Avm2Activation::from_nothing(uc);
+                if loader_isolated && let MovieLoaderVMData::Avm2 { loader_info, .. } = vm_data {
+                    // The image belongs to the movie that loaded it
+                    let owner = loader_info
+                        .loader()
+                        .map(|loader| loader.display_object().movie())
+                        .filter(|owner| owner.is_isolated());
+                    activation.set_isolated_by(owner);
+                }
 
                 let library = activation.context.library.library_for_movie_mut(movie);
 

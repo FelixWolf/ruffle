@@ -228,6 +228,19 @@ impl NavigatorBackend for WebNavigatorBackend {
 
         let window = window().expect("window()");
 
+        // Without script access, the content isn't trusted by the page, so it must not submit forms
+        // to its site either: these would be sent on behalf of the user.
+        if !self.allow_script_access
+            && matches!(&vars_method, Some((NavigationMethod::Post, _)))
+            && window
+                .location()
+                .origin()
+                .is_ok_and(|origin| origin == url.origin().ascii_serialization())
+        {
+            tracing::warn!("SWF tried to submit a form to the site it's embedded in");
+            return;
+        }
+
         if url.scheme() != "javascript" {
             if self.open_url_mode == OpenUrlMode::Confirm {
                 let message = format!("The SWF file wants to open the website {}", url);
@@ -269,6 +282,9 @@ impl NavigatorBackend for WebNavigatorBackend {
                 if !target.is_empty() {
                     form.set_target(target);
                 }
+                if target == "_blank" {
+                    let _ = form.set_attribute("rel", "noopener");
+                }
 
                 if navmethod == NavigationMethod::Get {
                     // Browsers will clobber any query string with "the whole form input", so we need to re-add them here
@@ -308,7 +324,13 @@ impl NavigatorBackend for WebNavigatorBackend {
                 if target.is_empty() {
                     let _ = window.location().assign(url.as_str());
                 } else {
-                    let _ = window.open_with_url_and_target(url.as_str(), target);
+                    // Don't give the opened page control over this one.
+                    let features = if target == "_blank" { "noopener" } else { "" };
+                    let _ = window.open_with_url_and_target_and_features(
+                        url.as_str(),
+                        target,
+                        features,
+                    );
                 }
             }
         };
@@ -329,11 +351,13 @@ impl NavigatorBackend for WebNavigatorBackend {
                 .any(|allowed| allowed == &format!("{}://{}", url.scheme(), host))
             {
                 RequestCredentials::Include
-            } else {
+            } else if request.with_credentials() {
                 RequestCredentials::SameOrigin
+            } else {
+                RequestCredentials::Omit
             }
         } else {
-            RequestCredentials::SameOrigin
+            RequestCredentials::Omit
         };
 
         Box::pin(async move {

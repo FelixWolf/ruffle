@@ -2488,9 +2488,13 @@ impl<'gc> EditText<'gc> {
                 Avm2::dispatch_event(activation.context, event, object.into());
             }
         } else {
-            context
-                .navigator
-                .navigate_to_url(&url.to_utf8_lossy(), &target.to_utf8_lossy(), None);
+            crate::isolation::navigate(
+                context,
+                self.movie().is_isolated(),
+                &url.to_utf8_lossy(),
+                &target.to_utf8_lossy(),
+                None,
+            );
         }
     }
 
