@@ -1,10 +1,10 @@
 use crate::character::Character;
 use crate::context::UpdateContext;
+use crate::debug_ui::handle::MovieHandle;
 use crate::debug_ui::{ItemToSave, Message};
 use crate::tag_utils::SwfMovie;
-use egui::{Align, Button, CollapsingHeader, Grid, Id, Layout, TextEdit, Ui, Window};
+use egui::{Align, CollapsingHeader, Grid, Id, Layout, TextEdit, Ui, Window};
 use egui_extras::{Column, TableBuilder};
-use std::sync::Arc;
 use swf::CharacterId;
 use url::Url;
 
@@ -34,31 +34,22 @@ impl MovieListWindow {
             .scroll([true, true])
             .show(egui_ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let row_height = ui.spacing().interact_size.y;
-                    let spacing = ui.spacing().item_spacing.x;
+                    // Lay out the button first, so that the text field fills the remaining space.
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("✖").clicked() {
+                            self.url_search.clear();
+                        }
 
-                    let button_size = row_height;
-                    let input_width = ui.available_width() - button_size - spacing;
-
-                    ui.add_sized(
-                        [input_width, row_height],
-                        TextEdit::singleline(&mut self.url_search)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("Search"),
-                    );
-
-                    if ui
-                        .add_sized([button_size, row_height], Button::new("✕"))
-                        .clicked()
-                    {
-                        self.url_search.clear();
-                    }
+                        ui.add_sized(
+                            ui.available_size(),
+                            TextEdit::singleline(&mut self.url_search).hint_text("Search"),
+                        );
+                    });
                 });
 
                 let search = self.url_search.to_ascii_lowercase();
 
                 TableBuilder::new(ui)
-                    .striped(true)
                     .resizable(true)
                     .cell_layout(Layout::left_to_right(Align::Center))
                     .column(Column::auto())
@@ -99,7 +90,7 @@ impl MovieListWindow {
 
                             body.row(18.0, |mut row| {
                                 row.col(|ui| {
-                                    open_movie_button(ui, &movie, messages);
+                                    open_movie_button(ui, context, movie, messages);
                                 });
 
                                 row.col(|ui| {
@@ -122,7 +113,7 @@ impl MovieListWindow {
                                     if movie.data().is_empty() {
                                         ui.weak("(Empty)");
                                     } else if ui.button("Save File...").clicked() {
-                                        save_swf(&movie, messages);
+                                        save_swf(movie, messages);
                                     }
                                 });
                             });
@@ -140,24 +131,24 @@ pub struct MovieWindow {
 }
 
 impl MovieWindow {
-    pub fn show(
+    pub fn show<'gc>(
         &mut self,
         egui_ctx: &egui::Context,
-        context: &mut UpdateContext,
-        movie: Arc<SwfMovie>,
+        context: &mut UpdateContext<'gc>,
+        movie: SwfMovie<'gc>,
         messages: &mut Vec<Message>,
     ) -> bool {
         let mut keep_open = true;
 
-        Window::new(movie_name(&movie))
-            .id(Id::new(Arc::as_ptr(&movie)))
+        Window::new(movie_name(movie))
+            .id(Id::unique(movie.as_ptr()))
             .open(&mut keep_open)
             .scroll([true, true])
             .show(egui_ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.open_panel, Panel::Information, "Information");
 
-                    if let Some(library) = context.library.library_for_movie(movie.clone())
+                    if let Some(library) = context.library.library_for_movie(movie)
                         && !library.characters().is_empty()
                     {
                         ui.selectable_value(&mut self.open_panel, Panel::Characters, "Characters");
@@ -166,18 +157,23 @@ impl MovieWindow {
                 ui.separator();
 
                 match self.open_panel {
-                    Panel::Information => self.show_information(ui, &movie, messages),
-                    Panel::Characters => self.show_characters(ui, context, &movie),
+                    Panel::Information => self.show_information(ui, movie, messages),
+                    Panel::Characters => self.show_characters(ui, context, movie),
                 }
             });
         keep_open
     }
 
-    fn show_characters(&mut self, ui: &mut Ui, context: &mut UpdateContext, movie: &Arc<SwfMovie>) {
+    fn show_characters<'gc>(
+        &mut self,
+        ui: &mut Ui,
+        context: &mut UpdateContext<'gc>,
+        movie: SwfMovie<'gc>,
+    ) {
         // Cloned up here so we can still use context afterwards
         let (characters, export_characters) = context
             .library
-            .library_for_movie(movie.clone())
+            .library_for_movie(movie)
             .map(|l| (l.characters().clone(), l.export_characters().clone()))
             .unwrap_or_default();
 
@@ -185,7 +181,7 @@ impl MovieWindow {
             .hint_text("Search for name or ID")
             .show(ui);
 
-        Grid::new(ui.id().with("characters"))
+        Grid::new(ui.scope_id().with("characters"))
             .num_columns(3)
             .show(ui, |ui| {
                 let mut sorted_keys: Vec<CharacterId> = characters.keys().cloned().collect();
@@ -218,17 +214,12 @@ impl MovieWindow {
             });
     }
 
-    fn show_information(
-        &mut self,
-        ui: &mut Ui,
-        movie: &Arc<SwfMovie>,
-        messages: &mut Vec<Message>,
-    ) {
+    fn show_information(&mut self, ui: &mut Ui, movie: SwfMovie, messages: &mut Vec<Message>) {
         if !movie.data().is_empty() && ui.button("Save File...").clicked() {
             save_swf(movie, messages);
         }
 
-        Grid::new(ui.id().with("information"))
+        Grid::new(ui.scope_id().with("information"))
             .num_columns(2)
             .show(ui, |ui| {
                 ui.label("URL");
@@ -296,10 +287,10 @@ impl MovieWindow {
 
         if !movie.parameters().is_empty() {
             CollapsingHeader::new("Parameters")
-                .id_salt(ui.id().with("parameters"))
+                .id_salt(ui.scope_id().with("parameters"))
                 .default_open(false)
                 .show(ui, |ui| {
-                    Grid::new(ui.id().with("parameters"))
+                    Grid::new(ui.scope_id().with("parameters"))
                         .num_columns(2)
                         .show(ui, |ui| {
                             for (key, value) in movie.parameters() {
@@ -313,13 +304,18 @@ impl MovieWindow {
     }
 }
 
-pub fn movie_name(movie: &Arc<SwfMovie>) -> String {
-    format!("SWF {:p}", Arc::as_ptr(movie))
+pub fn movie_name(movie: SwfMovie) -> String {
+    format!("SWF {:p}", movie.as_ptr())
 }
 
-pub fn open_movie_button(ui: &mut Ui, movie: &Arc<SwfMovie>, messages: &mut Vec<Message>) {
+pub fn open_movie_button<'gc>(
+    ui: &mut Ui,
+    context: &UpdateContext<'gc>,
+    movie: SwfMovie<'gc>,
+    messages: &mut Vec<Message>,
+) {
     if ui.button(movie_name(movie)).clicked() {
-        messages.push(Message::TrackMovie(movie.clone()));
+        messages.push(Message::TrackMovie(MovieHandle::new(context, movie)));
     }
 }
 
@@ -341,7 +337,7 @@ pub fn open_character_button(ui: &mut Ui, character: Character) {
     ui.label(name);
 }
 
-fn save_swf(movie: &Arc<SwfMovie>, messages: &mut Vec<Message>) {
+fn save_swf(movie: SwfMovie, messages: &mut Vec<Message>) {
     let suggested_name = if let Ok(url) = Url::parse(movie.url()) {
         url.path_segments()
             .and_then(|mut segments| segments.next_back())
@@ -356,8 +352,7 @@ fn save_swf(movie: &Arc<SwfMovie>, messages: &mut Vec<Message>) {
         tracing::error!("Couldn't write swf: {e}");
     } else {
         messages.push(Message::SaveFile(ItemToSave {
-            suggested_name: suggested_name
-                .unwrap_or_else(|| format!("{:p}.swf", Arc::as_ptr(movie))),
+            suggested_name: suggested_name.unwrap_or_else(|| format!("{:p}.swf", movie.as_ptr())),
             data,
         }));
     }

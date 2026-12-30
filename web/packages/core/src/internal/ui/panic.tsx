@@ -1,14 +1,14 @@
-import { text, textAsParagraphs } from "../i18n";
+import { text, textAsParagraphs } from "../i18n.js";
 import { createRef } from "tsx-dom";
-import { buildInfo } from "../../build-info";
-import { RUFFLE_ORIGIN } from "../constants";
+import { buildInfo } from "../../build-info.js";
+import { RUFFLE_ORIGIN } from "../constants.js";
 import {
     InvalidOptionsError,
     InvalidSwfError,
     LoadBeginError,
     LoadRuffleWasmError,
     LoadSwfError,
-} from "../errors";
+} from "../errors.js";
 
 interface PanicLink {
     type: "open_link";
@@ -375,7 +375,8 @@ function createPanicError(error: Error | null): {
         if (
             message.includes("is not a valid url") ||
             message.includes("invalid url") ||
-            message.includes("invalid base url")
+            message.includes("invalid base url") ||
+            message.includes("cannot be parsed as a url")
         ) {
             // TODO: Switch to `URL.canParse` when support improves
             let baseURIValid;
@@ -405,7 +406,7 @@ function createPanicError(error: Error | null): {
     return {
         body: textAsParagraphs("error-unknown", {
             buildDate: buildInfo.buildDate,
-            outdated: String(isBuildOutdated),
+            outdated: String(isBuildOutdated()),
         }),
         actions: [
             CommonActions.createReportOrUpdate(),

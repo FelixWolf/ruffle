@@ -1,6 +1,6 @@
 use crate::avm2::Multiname;
 use crate::avm2::activation::Activation;
-use crate::avm2::error::{Error, make_error_1001, make_error_1063};
+use crate::avm2::error::{Error, make_error_1001};
 use crate::avm2::method::{Method, MethodKind, ParamConfig};
 use crate::avm2::object::{ClassObject, FunctionObject};
 use crate::avm2::scope::ScopeChain;
@@ -12,6 +12,7 @@ use gc_arena::{Collect, Gc};
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::fmt;
+use std::mem::DropGuard;
 
 /// Represents a bound method.
 #[derive(Clone, Collect)]
@@ -189,7 +190,7 @@ pub struct FunctionArgsIter<'a, 'gc> {
     back: usize,
 }
 
-impl<'a, 'gc> Iterator for FunctionArgsIter<'a, 'gc> {
+impl<'gc> Iterator for FunctionArgsIter<'_, 'gc> {
     type Item = Value<'gc>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -207,7 +208,7 @@ impl<'a, 'gc> Iterator for FunctionArgsIter<'a, 'gc> {
     }
 }
 
-impl<'a, 'gc> DoubleEndedIterator for FunctionArgsIter<'a, 'gc> {
+impl DoubleEndedIterator for FunctionArgsIter<'_, '_> {
     fn next_back(&mut self) -> Option<Self::Item> {
         if self.next >= self.back {
             None
@@ -237,7 +238,7 @@ pub fn exec<'gc>(
     scope: ScopeChain<'gc>,
     receiver: Value<'gc>,
     bound_superclass: Option<ClassObject<'gc>>,
-    arguments: FunctionArgs<'_, 'gc>,
+    user_arguments: FunctionArgs<'_, 'gc>,
     activation: &mut Activation<'_, 'gc>,
     callee: Option<FunctionObject<'gc>>,
 ) -> Result<Value<'gc>, Error<'gc>> {
@@ -252,29 +253,51 @@ pub fn exec<'gc>(
 
     let ret = match method.method_kind() {
         MethodKind::Native { native_method, .. } => {
+            let declared_arg_count = method.signature().len();
+
+            // We must initialize the stack frame here so the lifetime works out
+            let stack = activation.context.avm2.stack;
+            let stack_frame = stack.get_frame(declared_arg_count);
+
             let caller_domain = activation.caller_domain();
             let caller_movie = activation.caller_movie();
-            let mut activation = Activation::from_builtin(
-                activation.context,
-                bound_superclass,
+            let mut activation = Activation::from_nothing(activation.context);
+            activation.set_isolated_by(isolated_by);
+
+            // Clean up the stack frame and scope stack on every exit, including
+            // unwinding after a panic.
+            let mut activation = DropGuard::new(&mut activation, |activation| activation.cleanup());
+            activation.init_from_builtin(
+                method,
                 scope,
+                user_arguments,
+                stack_frame,
+                bound_superclass,
                 caller_domain,
                 caller_movie,
                 caller_dxns,
-            );
-            activation.set_isolated_by(isolated_by);
+            )?;
 
-            method.resolve_info(&mut activation)?;
+            // Retrieve the arguments from the Activation's stack frame.
+            let args_vec: Vec<_>;
+            let args = if method.is_variadic() {
+                let signature = method.resolved_param_config();
 
-            let signature = method.resolved_param_config();
+                // We need to allocate a buffer, then put the coerced args into
+                // it, then put the rest of the variadic args into it. We can't
+                // just put them all on the AVM stack because ActionScript can
+                // use `Function.apply` to call a method with a massive number
+                // of arguments, which would overflow the AVM stack.
+                args_vec = activation.collect_all_arguments(signature, user_arguments);
 
-            // Check for too many arguments
-            if arguments.len() > signature.len() && !method.is_variadic() && !method.is_unchecked()
-            {
-                return Err(make_error_1063(&mut activation, method, arguments.len()));
-            }
+                FunctionArgs::from_slice(&args_vec)
+            } else {
+                // Non-variadic methods have exactly the number of declared
+                // arguments as arguments, so we can just take a slice into the
+                // Activation's stack frame.
 
-            let arguments = activation.resolve_parameters(method, arguments, signature)?;
+                activation.get_args(declared_arg_count as u32)
+            };
 
             #[cfg(feature = "tracy_avm")]
             let _span = {
@@ -289,9 +312,7 @@ pub fn exec<'gc>(
 
             activation.context.avm2.push_call(mc, method);
 
-            let arguments = FunctionArgs::from_slice(&arguments);
-
-            native_method(&mut activation, receiver, arguments)
+            native_method(&mut activation, receiver, args)
         }
         MethodKind::Bytecode { .. } => {
             if method.body().is_none() {
@@ -300,27 +321,26 @@ pub fn exec<'gc>(
 
             // We must initialize the stack frame here so the lifetime works out
             let stack = activation.context.avm2.stack;
-            let stack_frame = stack.get_stack_frame(method);
+            let stack_frame = stack.get_frame_for_method(method);
 
             // This used to be a one step called Activation::from_method,
             // but avoiding moving an Activation around helps perf
             let mut activation = Activation::from_nothing(activation.context);
             activation.set_isolated_by(isolated_by);
-            if let Err(e) = activation.init_from_method(
+
+            // Clean up the stack frame and scope stack on every exit, including
+            // unwinding after a panic.
+            let mut activation = DropGuard::new(&mut activation, |activation| activation.cleanup());
+            activation.init_from_method(
                 method,
                 scope,
                 receiver,
-                arguments,
+                user_arguments,
                 stack_frame,
                 bound_superclass,
                 callee,
                 caller_dxns,
-            ) {
-                // If an error is thrown during verification or argument coercion,
-                // we still need to call cleanup to dispose of the stack frame
-                activation.cleanup();
-                return Err(e);
-            }
+            )?;
 
             #[cfg(feature = "tracy_avm")]
             let _span = {
@@ -340,11 +360,7 @@ pub fn exec<'gc>(
 
             activation.context.avm2.push_call(mc, method);
 
-            let result = activation.run_actions(method);
-
-            activation.cleanup();
-
-            result
+            activation.run_actions(method)
         }
     };
     activation.context.avm2.pop_call(mc);
@@ -361,12 +377,18 @@ impl fmt::Debug for BoundMethod<'_> {
     }
 }
 
-pub fn display_function<'gc>(output: &mut WString, method: Method<'gc>) {
+pub fn display_function(output: &mut WString, method: Method) {
     let bound_class = method.bound_class();
 
     if let Some(bound_class) = bound_class {
-        let name = bound_class.name().to_qualified_name_no_mc();
-        output.push_str(&name);
+        // Only classes in public namespaces are printed with their namespace;
+        // internal and private classes are printed with just their local name.
+        let name = bound_class.name();
+        if name.namespace().is_public() {
+            output.push_str(&name.to_qualified_name_no_mc());
+        } else {
+            output.push_str(&name.local_name());
+        }
     }
 
     // NOTE: The name of a bytecode method refers to the name of the trait that contains the method,
@@ -396,7 +418,7 @@ pub fn display_function<'gc>(output: &mut WString, method: Method<'gc>) {
                     TraitKind::Getter { .. } => output.push_utf8("get "),
                     _ => (),
                 }
-                if method_trait.name().namespace().is_namespace() {
+                if method_trait.name().namespace().is_public() {
                     output.push_str(&method_trait.name().to_qualified_name_no_mc());
                 } else {
                     output.push_str(&method_trait.name().local_name());

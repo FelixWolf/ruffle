@@ -1,4 +1,4 @@
-import type { BaseLoadOptions } from "./load-options";
+import type { BaseLoadOptions } from "./load-options.js";
 import {
     AutoPlay,
     BackgroundExecutionMode,
@@ -12,7 +12,8 @@ import {
     WindowMode,
     ScrollingBehavior,
     DeviceFontRenderer,
-} from "./load-options";
+    BfcacheBehavior,
+} from "./load-options.js";
 
 export const DEFAULT_CONFIG: Required<BaseLoadOptions> = {
     allowScriptAccess: false,
@@ -24,6 +25,7 @@ export const DEFAULT_CONFIG: Required<BaseLoadOptions> = {
     upgradeToHttps: true,
     compatibilityRules: true,
     favorFlash: true,
+    bfcacheBehavior: BfcacheBehavior.RestoreAndInform,
     warnOnUnsupportedContent: true,
     logLevel: LogLevel.Error,
     showSwfDownload: false,

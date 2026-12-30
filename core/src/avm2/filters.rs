@@ -168,7 +168,7 @@ impl FilterAvm2Ext for Filter {
             )?));
         }
 
-        unreachable!("{object:?} must be of type BitmapFilter")
+        panic!("Unexpected BitmapFilter type {object:?}")
     }
 
     fn as_avm2_object<'gc>(
@@ -225,7 +225,7 @@ fn avm2_to_bevel_filter<'gc>(
         .coerce_to_boolean();
     let quality = object
         .get_slot(bevel_filter_slots::QUALITY)
-        .coerce_to_u32(activation)?;
+        .coerce_to_i32(activation)?;
     let shadow_alpha = object
         .get_slot(bevel_filter_slots::SHADOW_ALPHA)
         .coerce_to_number(activation)?;
@@ -300,7 +300,7 @@ fn avm2_to_blur_filter<'gc>(
         .coerce_to_number(activation)?;
     let quality = object
         .get_slot(blur_filter_slots::QUALITY)
-        .coerce_to_u32(activation)?;
+        .coerce_to_i32(activation)?;
     Ok(Filter::BlurFilter(BlurFilter {
         blur_x: Fixed16::from_f64(blur_x.max(0.0)),
         blur_y: Fixed16::from_f64(blur_y.max(0.0)),
@@ -347,10 +347,7 @@ fn color_matrix_filter_to_avm2<'gc>(
     activation: &mut Activation<'_, 'gc>,
     filter: &ColorMatrixFilter,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    let matrix = ArrayObject::from_storage(
-        activation.context,
-        filter.matrix.iter().map(|v| Value::from(*v)).collect(),
-    );
+    let matrix = ArrayObject::from_iter(activation.context, filter.matrix.iter().copied());
     activation
         .avm2()
         .classes()
@@ -421,13 +418,9 @@ fn convolution_filter_to_avm2<'gc>(
     activation: &mut Activation<'_, 'gc>,
     filter: &ConvolutionFilter,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    let matrix = ArrayObject::from_storage(
+    let matrix = ArrayObject::from_iter(
         activation.context,
-        filter
-            .matrix
-            .iter()
-            .map(|v| Value::from(f64::from(*v)))
-            .collect(),
+        filter.matrix.iter().map(|v| f64::from(*v)),
     );
     activation.avm2().classes().convolutionfilter.construct(
         activation,
@@ -493,19 +486,16 @@ fn avm2_to_displacement_map_filter<'gc>(
         .coerce_to_number(activation)?;
     let map_bitmap =
         if let Value::Object(bitmap) = object.get_slot(displacement_map_filter_slots::MAP_BITMAP) {
-            Some(
-                bitmap
-                    .as_bitmap_data()
-                    .unwrap()
-                    .bitmap_handle(activation.gc(), activation.context.renderer),
-            )
+            Some(bitmap.as_bitmap_data().unwrap())
+                .filter(|b| !b.disposed())
+                .map(|b| b.bitmap_handle(activation.gc(), activation.context.renderer))
         } else {
             None
         };
     Ok(Filter::DisplacementMapFilter(DisplacementMapFilter {
         color: Color::from_rgb(color, (alpha * 255.0) as u8),
-        component_x: component_x as u8,
-        component_y: component_y as u8,
+        component_x,
+        component_y,
         map_bitmap,
         map_point,
         mode,
@@ -580,7 +570,7 @@ fn avm2_to_drop_shadow_filter<'gc>(
         .coerce_to_boolean();
     let quality = object
         .get_slot(drop_shadow_filter_slots::QUALITY)
-        .coerce_to_u32(activation)?;
+        .coerce_to_i32(activation)?;
     let strength = object
         .get_slot(drop_shadow_filter_slots::STRENGTH)
         .coerce_to_number(activation)?;
@@ -648,7 +638,7 @@ fn avm2_to_glow_filter<'gc>(
         .coerce_to_boolean();
     let quality = object
         .get_slot(glow_filter_slots::QUALITY)
-        .coerce_to_u32(activation)?;
+        .coerce_to_i32(activation)?;
     let strength = object
         .get_slot(glow_filter_slots::STRENGTH)
         .coerce_to_number(activation)?;
@@ -751,7 +741,7 @@ fn avm2_to_gradient_filter<'gc>(
         .coerce_to_boolean();
     let quality = object
         .get_slot(gradient_bevel_filter_slots::_QUALITY)
-        .coerce_to_u32(activation)?;
+        .coerce_to_i32(activation)?;
     let strength = object
         .get_slot(gradient_bevel_filter_slots::_STRENGTH)
         .coerce_to_number(activation)?;
@@ -783,26 +773,15 @@ fn gradient_filter_to_avm2<'gc>(
     filter: &GradientFilter,
     class: ClassObject<'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    let colors = ArrayObject::from_storage(
+    let colors = ArrayObject::from_iter(
         activation.context,
-        filter
-            .colors
-            .iter()
-            .map(|v| Value::from(v.color.to_rgb()))
-            .collect(),
+        filter.colors.iter().map(|v| v.color.to_rgb()),
     );
-    let alphas = ArrayObject::from_storage(
+    let alphas = ArrayObject::from_iter(
         activation.context,
-        filter
-            .colors
-            .iter()
-            .map(|v| Value::from(f64::from(v.color.a) / 255.0))
-            .collect(),
+        filter.colors.iter().map(|v| f64::from(v.color.a) / 255.0),
     );
-    let ratios = ArrayObject::from_storage(
-        activation.context,
-        filter.colors.iter().map(|v| Value::from(v.ratio)).collect(),
-    );
+    let ratios = ArrayObject::from_iter(activation.context, filter.colors.iter().map(|v| v.ratio));
     class.construct(
         activation,
         &[
@@ -828,25 +807,33 @@ fn gradient_filter_to_avm2<'gc>(
     )
 }
 
+/// Returns the left, top, right and bottom extensions of a `ShaderFilter`.
+pub fn shader_filter_extensions<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    object: Object<'gc>,
+) -> Result<(i32, i32, i32, i32), Error<'gc>> {
+    Ok((
+        object
+            .get_slot(shader_filter_slots::_LEFT_EXTENSION)
+            .coerce_to_i32(activation)?,
+        object
+            .get_slot(shader_filter_slots::_TOP_EXTENSION)
+            .coerce_to_i32(activation)?,
+        object
+            .get_slot(shader_filter_slots::_RIGHT_EXTENSION)
+            .coerce_to_i32(activation)?,
+        object
+            .get_slot(shader_filter_slots::_BOTTOM_EXTENSION)
+            .coerce_to_i32(activation)?,
+    ))
+}
+
 fn avm2_to_shader_filter<'gc>(
     activation: &mut Activation<'_, 'gc>,
     object: Object<'gc>,
 ) -> Result<ShaderFilter<'static>, Error<'gc>> {
-    let bottom_extension = object
-        .get_slot(shader_filter_slots::_BOTTOM_EXTENSION)
-        .coerce_to_i32(activation)?;
-
-    let left_extension = object
-        .get_slot(shader_filter_slots::_LEFT_EXTENSION)
-        .coerce_to_i32(activation)?;
-
-    let right_extension = object
-        .get_slot(shader_filter_slots::_RIGHT_EXTENSION)
-        .coerce_to_i32(activation)?;
-
-    let top_extension = object
-        .get_slot(shader_filter_slots::_TOP_EXTENSION)
-        .coerce_to_i32(activation)?;
+    let (left_extension, top_extension, right_extension, bottom_extension) =
+        shader_filter_extensions(activation, object)?;
 
     let shader_obj = object
         .get_slot(shader_filter_slots::_SHADER)
@@ -904,25 +891,22 @@ fn get_gradient_colors<'gc>(
             .as_object()
         && let Some(ratios_array) = ratios_object.as_array_storage()
     {
-        // Flash only keeps the elements from any array until the lowest index in each array
-        for i in 0..ratios_array
-            .length()
-            .min(alphas_array.length())
-            .min(colors_array.length())
-        {
+        // Flash keeps min(colors, ratios) entries; missing alphas default to 1.0.
+        for i in 0..ratios_array.length().min(colors_array.length()) {
             let color = colors_array
                 .get(i)
                 .map(|v| v.coerce_to_u32(activation))
                 .transpose()?
                 .unwrap_or_default();
-            let alpha = colors_array
+            let alpha = match alphas_array.get(i) {
+                Some(value) => value.coerce_to_number(activation)? as f32,
+                None if i < alphas_array.length() => 0.0,
+                // Flash pads a short alphas array with 1.0.
+                None => 1.0,
+            };
+            let ratio = ratios_array
                 .get(i)
-                .map(|v| v.coerce_to_number(activation))
-                .transpose()?
-                .unwrap_or_default() as f32;
-            let ratio = colors_array
-                .get(i)
-                .map(|v| v.coerce_to_u32(activation))
+                .map(|v| v.coerce_to_i32(activation))
                 .transpose()?
                 .unwrap_or_default();
             colors.push(GradientRecord {

@@ -2,13 +2,12 @@
 
 use crate::avm2::Error;
 use crate::avm2::activation::Activation;
-use crate::avm2::array::ArrayStorage;
 use crate::avm2::error::{make_error_2001, make_error_2109};
 use crate::avm2::function::FunctionArgs;
 use crate::avm2::object::ArrayObject;
 use crate::avm2::parameters::ParametersExt;
 use crate::avm2::value::Value;
-use crate::display_object::{MovieClip, Scene};
+use crate::display_object::{GotoInfo, MovieClip, Scene, StopOrPlay};
 use crate::string::{AvmString, WString};
 
 /// Implements `addFrameScript`, an undocumented method of `MovieClip` used to
@@ -147,12 +146,12 @@ fn labels_for_scene<'gc>(
 
             frame_label_class.construct(activation, &args)
         })
-        .collect::<Result<ArrayStorage<'gc>, Error<'gc>>>()?;
+        .collect::<Result<Vec<Value<'gc>>, Error<'gc>>>()?;
 
     Ok((
         scene_name.to_string(),
         *scene_length,
-        ArrayObject::from_storage(activation.context, frame_labels),
+        ArrayObject::from_slice(activation.context, &frame_labels),
     ))
 }
 
@@ -283,9 +282,9 @@ pub fn get_scenes<'gc>(
 
                 scene_class.construct(activation, &args)
             })
-            .collect::<Result<ArrayStorage<'gc>, Error<'gc>>>()?;
+            .collect::<Result<Vec<Value<'gc>>, Error<'gc>>>()?;
 
-        return Ok(ArrayObject::from_storage(activation.context, scene_objects).into());
+        return Ok(ArrayObject::from_slice(activation.context, &scene_objects).into());
     }
 
     Ok(Value::Undefined)
@@ -362,7 +361,7 @@ pub fn goto_and_play<'gc>(
         let frame_or_label = args.get_value(0);
         let scene = args.try_get_string(1);
 
-        goto_frame(activation, mc, frame_or_label, scene, false)?;
+        goto_frame(activation, mc, frame_or_label, scene, StopOrPlay::Play)?;
     }
 
     Ok(Value::Undefined)
@@ -383,7 +382,7 @@ pub fn goto_and_stop<'gc>(
         let frame_or_label = args.get_value(0);
         let scene = args.try_get_string(1);
 
-        goto_frame(activation, mc, frame_or_label, scene, true)?;
+        goto_frame(activation, mc, frame_or_label, scene, StopOrPlay::Stop)?;
     }
 
     Ok(Value::Undefined)
@@ -394,7 +393,7 @@ pub fn goto_frame<'gc>(
     mc: MovieClip<'gc>,
     frame_or_label: Value<'gc>,
     scene_str: Option<AvmString<'gc>>,
-    stop: bool,
+    stop_or_play: StopOrPlay,
 ) -> Result<(), Error<'gc>> {
     let scene = match scene_str {
         None => mc
@@ -451,7 +450,18 @@ pub fn goto_frame<'gc>(
         }
     };
 
-    mc.goto_frame(activation.context, frame.max(1) as u16, stop);
+    if frame == 0 && mc.is_executing_avm2_frame_script() {
+        // Frame zero itself and other invalid values that get coerced into
+        // it should NOOP the Goto.
+        return Ok(());
+    }
+
+    let goto_info = GotoInfo {
+        frame: frame.max(1) as u16,
+        stop_or_play,
+    };
+
+    mc.goto_frame(activation.context, goto_info);
 
     Ok(())
 }
@@ -546,7 +556,12 @@ pub fn prev_scene<'gc>(
             length: _,
         }) = mc.previous_scene()
     {
-        mc.goto_frame(activation.context, start, false);
+        let goto_info = GotoInfo {
+            frame: start,
+            stop_or_play: StopOrPlay::Play,
+        };
+
+        mc.goto_frame(activation.context, goto_info);
     }
 
     Ok(Value::Undefined)
@@ -569,7 +584,12 @@ pub fn next_scene<'gc>(
             length: _,
         }) = mc.next_scene()
     {
-        mc.goto_frame(activation.context, start, false);
+        let goto_info = GotoInfo {
+            frame: start,
+            stop_or_play: StopOrPlay::Play,
+        };
+
+        mc.goto_frame(activation.context, goto_info);
     }
 
     Ok(Value::Undefined)

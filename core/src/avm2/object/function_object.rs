@@ -17,7 +17,6 @@ use gc_arena::barrier::unlock;
 use gc_arena::{Collect, Gc, GcWeak, Mutation, lock::Lock};
 use ruffle_common::utils::HasPrefixField;
 use ruffle_macros::istr;
-use std::sync::Arc;
 
 /// An Object which can be called to execute its function code.
 #[derive(Collect, Clone, Copy)]
@@ -52,7 +51,7 @@ pub struct FunctionObjectData<'gc> {
 
     /// The isolated movie that obtained this reference to a builtin function, if any.
     /// See [`crate::isolation`].
-    isolated_by: Option<Arc<SwfMovie>>,
+    isolated_by: Option<SwfMovie<'gc>>,
 }
 
 impl<'gc> FunctionObject<'gc> {
@@ -88,7 +87,7 @@ impl<'gc> FunctionObject<'gc> {
         scope: ScopeChain<'gc>,
         receiver: Option<Value<'gc>>,
         bound_superclass_object: Option<ClassObject<'gc>>,
-        isolated_by: Option<Arc<SwfMovie>>,
+        isolated_by: Option<SwfMovie<'gc>>,
     ) -> FunctionObject<'gc> {
         let fn_class = context.avm2.classes().function;
         let exec = BoundMethod::from_method(method, scope, receiver, bound_superclass_object);
@@ -173,8 +172,8 @@ impl<'gc> FunctionObject<'gc> {
         unlock!(Gc::write(mc, self.0), FunctionObjectData, prototype).set(proto);
     }
 
-    pub fn isolated_by(self) -> Option<&'gc Arc<SwfMovie>> {
-        Gc::as_ref(self.0).isolated_by.as_ref()
+    pub fn isolated_by(self) -> Option<SwfMovie<'gc>> {
+        self.0.isolated_by
     }
 
     pub fn executable(&self) -> &BoundMethod<'gc> {

@@ -9,15 +9,12 @@ use crate::string::{AvmString, StringContext, WStr, WString};
 use crate::tag_utils;
 use crate::tag_utils::ControlFlow;
 use gc_arena::Collect;
-use ruffle_common::tag_utils::{SwfMovie, SwfSlice, SwfStream};
+use ruffle_common::tag_utils::{SwfMovie, SwfMovieData, SwfSlice, SwfStream};
 use std::str;
-use std::sync::Arc;
 use swf::TagCode;
 
 mod accessibility;
 pub(super) mod array;
-pub(crate) mod as_broadcaster;
-mod as_setup_error;
 mod asnative;
 mod asset_cache;
 mod automation_action_generator;
@@ -34,12 +31,10 @@ mod color;
 pub(crate) mod color_matrix_filter;
 pub(crate) mod color_transform;
 pub(crate) mod context_menu;
-pub(crate) mod context_menu_item;
 pub(crate) mod convolution_filter;
 pub(crate) mod date;
 pub(crate) mod displacement_map_filter;
 pub(crate) mod drop_shadow_filter;
-pub(crate) mod error;
 mod external_interface;
 pub(crate) mod file_reference;
 pub(crate) mod file_reference_list;
@@ -58,10 +53,8 @@ mod movie_clip_loader;
 pub(crate) mod netconnection;
 pub(crate) mod netstream;
 pub(crate) mod number;
-mod object;
-mod point;
+pub(crate) mod object;
 mod print_job;
-mod rectangle;
 mod remote_lso_usage;
 mod selection;
 pub(crate) mod shared_object;
@@ -80,7 +73,7 @@ mod text_format;
 mod text_renderer;
 pub(crate) mod text_snapshot;
 pub(crate) mod transform;
-mod video;
+pub(crate) mod video;
 pub(crate) mod xml;
 mod xml_node;
 pub(crate) mod xml_socket;
@@ -326,17 +319,19 @@ pub fn create_timer<'gc>(
     // `setInterval` was added in Flash Player 6 but is not version-gated.
     use crate::timer::TimerCallback;
 
-    let (callback, interval) = match args.get(0) {
-        Some(Value::Object(o)) if o.as_function().is_some() => (
+    let callback_object = args.get(0).and_then(|v| v.as_object_ignoring_clip());
+
+    let (callback, interval) = match callback_object {
+        Some(o) if o.as_function().is_some() => (
             TimerCallback::Avm1Function {
-                func: *o,
+                func: o,
                 params: args.get(2..).unwrap_or_default().to_vec(),
             },
             args.get(1),
         ),
-        Some(Value::Object(o)) => (
+        Some(o) => (
             TimerCallback::Avm1Method {
-                this: *o,
+                this: o,
                 method_name: args
                     .get(1)
                     .unwrap_or(&Value::Undefined)
@@ -357,10 +352,11 @@ pub fn create_timer<'gc>(
     // Otherwise, set a repeat count of 0 (repeat indefinitely)
     //
     // We start the timer immediately
+    let mc = activation.gc();
     let id = activation
         .context
         .timers
-        .add_timer(callback, interval, is_timeout);
+        .add_timer_with_id(mc, callback, interval, is_timeout);
 
     Ok(id.into())
 }
@@ -374,7 +370,7 @@ pub fn clear_interval<'gc>(
         .get(0)
         .unwrap_or(&Value::Undefined)
         .coerce_to_i32(activation)?;
-    if !activation.context.timers.remove(id) {
+    if !activation.context.timers.remove_timer_by_id(id) {
         tracing::info!("clearInterval: Timer {} does not exist", id);
     }
 
@@ -491,31 +487,12 @@ pub fn unescape<'gc>(
 pub struct SystemPrototypes<'gc> {
     pub object: Object<'gc>,
     pub object_constructor: Object<'gc>,
-    pub movie_clip: Object<'gc>,
-    pub text_format: Object<'gc>,
-    pub array: Object<'gc>,
-    pub array_constructor: Object<'gc>,
-    pub xml_node_constructor: Object<'gc>,
-    pub xml_constructor: Object<'gc>,
-    pub matrix_constructor: Object<'gc>,
-    pub point_constructor: Object<'gc>,
-    pub rectangle: Object<'gc>,
-    pub rectangle_constructor: Object<'gc>,
-    pub transform_constructor: Object<'gc>,
-    pub shared_object_constructor: Object<'gc>,
-    pub color_transform_constructor: Object<'gc>,
-    pub context_menu_constructor: Object<'gc>,
-    pub context_menu_item_constructor: Object<'gc>,
-    pub date_constructor: Object<'gc>,
-    pub bitmap_data: Object<'gc>,
-    pub file_reference: Object<'gc>,
 }
 
-pub fn load_playerglobal<'gc>(context: &mut UpdateContext<'gc>) {
-    let movie = Arc::new(
-        SwfMovie::from_data(PLAYERGLOBAL, "file:///".into(), None, None)
-            .expect("playerglobal_avm1.swf should be valid"),
-    );
+pub fn load_playerglobal(context: &mut UpdateContext) {
+    let movie_data = SwfMovieData::from_data(PLAYERGLOBAL, "file:///".into(), None, None)
+        .expect("playerglobal_avm1.swf should be valid");
+    let movie = SwfMovie::new(context.gc(), movie_data);
 
     let slice = SwfSlice::from(movie);
 
@@ -534,15 +511,9 @@ pub fn load_playerglobal<'gc>(context: &mut UpdateContext<'gc>) {
 /// Initialize default global scope and builtins for an AVM1 instance.
 pub fn create_globals<'gc>(
     context: &mut StringContext<'gc>,
-) -> (
-    SystemPrototypes<'gc>,
-    Object<'gc>,
-    as_broadcaster::BroadcasterFunctions<'gc>,
-) {
+) -> (SystemPrototypes<'gc>, Object<'gc>) {
     let (ref mut context, object, function) =
         DeclContext::new(context, object::create_class, function::create_class);
-
-    let (broadcaster_fns, as_broadcaster) = as_broadcaster::create_class(context, object.proto);
 
     let flash = Object::new(context.strings, Some(object.proto));
     let external = Object::new(context.strings, Some(object.proto));
@@ -561,26 +532,19 @@ pub fn create_globals<'gc>(
     let text_format = text_format::create_class(context, object.proto);
     let array = array::create_class(context, object.proto);
     let color = color::create_class(context, object.proto);
-    let error = error::create_class(context, object.proto);
     let xmlnode = xml_node::create_class(context, object.proto);
     let string = string::create_class(context, object.proto);
     let number = number::create_class(context, object.proto);
     let boolean = boolean::create_class(context, object.proto);
     let load_vars = load_vars::create_class(context, object.proto);
     let local_connection = local_connection::create_class(context, object.proto);
-    let matrix = matrix::create_class(context, object.proto);
-    let point = point::create_class(context, object.proto);
-    let rectangle = rectangle::create_class(context, object.proto);
     let color_transform = color_transform::create_class(context, object.proto);
     let external_interface = external_interface::create_class(context, object.proto);
-    let movie_clip_loader =
-        movie_clip_loader::create_class(context, object.proto, broadcaster_fns, array.proto);
+    let movie_clip_loader = movie_clip_loader::create_class(context, object.proto);
     let video = video::create_class(context, object.proto);
     let netstream = netstream::create_class(context, object.proto);
     let netconnection = netconnection::create_class(context, object.proto);
     let xml_socket = xml_socket::create_class(context, object.proto);
-    let context_menu = context_menu::create_class(context, object.proto);
-    let context_menu_item = context_menu_item::create_class(context, object.proto);
     let xml = xml::create_class(context, xmlnode.proto);
     let date = date::create_class(context, object.proto);
     let transform = transform::create_class(context, object.proto);
@@ -596,12 +560,10 @@ pub fn create_globals<'gc>(
     let gradient_bevel_filter = gradient_filter::create_bevel_class(context, bitmap_filter.proto);
     let gradient_glow_filter = gradient_filter::create_glow_class(context, bitmap_filter.proto);
     let bitmap_data = bitmap_data::create_class(context, object.proto);
-    let file_reference =
-        file_reference::create_class(context, object.proto, broadcaster_fns, array.proto);
-    let file_reference_list =
-        file_reference_list::create_class(context, object.proto, broadcaster_fns, array.proto);
+    let file_reference = file_reference::create_class(context, object.proto);
+    let file_reference_list = file_reference_list::create_class(context, object.proto);
     let shared_object = shared_object::create_class(context, object.proto);
-    let selection = selection::create(context, broadcaster_fns, array.proto);
+    let selection = selection::create(context);
     let camera = camera::create_class(context, object.proto);
     let microphone = microphone::create_class(context, object.proto);
     let print_job = print_job::create_class(context, object.proto);
@@ -610,14 +572,14 @@ pub fn create_globals<'gc>(
     let system = system::create(context);
     let system_security = system_security::create(context);
     let system_capabilities = system_capabilities::create(context);
-    let system_ime = system_ime::create(context, broadcaster_fns, array.proto);
+    let system_ime = system_ime::create(context);
     let system_product = system_product::create_class(context, object.proto);
 
     let math = math::create(context);
     let sound_codec = sound_codec::create(context);
-    let mouse = mouse::create(context, broadcaster_fns, array.proto);
-    let key = key::create(context, broadcaster_fns, array.proto);
-    let stage = stage::create(context, broadcaster_fns, array.proto);
+    let mouse = mouse::create(context);
+    let key = key::create(context);
+    let stage = stage::create(context);
     let accessibility = accessibility::create(context);
 
     let text_renderer = text_renderer::create_class(context, object.proto);
@@ -626,7 +588,6 @@ pub fn create_globals<'gc>(
     let action_generator = automation_action_generator::create_class(context, object.proto);
     let automation_configuration = automation_configuration::create_class(context, object.proto);
 
-    let as_setup_error = as_setup_error::create_class(context, object.proto);
     let asset_cache = asset_cache::create_class(context, object.proto);
     let remote_lso_usage = remote_lso_usage::create_class(context, object.proto);
 
@@ -634,28 +595,29 @@ pub fn create_globals<'gc>(
     let globals = Object::new_without_proto(context.gc());
     let decls = declare_properties! {
         // ASnative doesn't seem to have an ASnative index (searched in `ASnative(0..10000, 0..10000)`).
-        "ASnative" => method(asnative::asnative; DONT_ENUM);
+        // It also has no `__proto__`!
+        "ASnative" => method(@Bare asnative::asnative; DONT_ENUM);
         // TODO: ASconstructor
         "Object" => value(object.constr; DONT_ENUM);
         "Function" => value(function.constr; DONT_ENUM | VERSION_6);
-        // TODO: enableDebugConsole - is this only present in the debugger version of FP?
+        // skipped: enableDebugConsole - this is only present in the debugger version of FP
         "NaN" => property(get_nan; DONT_ENUM);
         "Infinity" => property(get_infinity; DONT_ENUM);
 
         // Starting from here, FP defines these through its embedded `playerglobals.swf`
         "MovieClip" => value(movie_clip.constr; DONT_ENUM);
         "XMLSocket" => value(xml_socket.constr; DONT_ENUM);
-        "AsBroadcaster" => value(as_broadcaster.constr; DONT_ENUM);
+        "AsBroadcaster" => value(null; DONT_ENUM); // Actually in globals.as, reserve the spot here
         "Color" => value(color.constr; DONT_ENUM);
         "NetConnection" => value(netconnection.constr; DONT_ENUM);
         "NetStream" => value(netstream.constr; DONT_ENUM);
         "Camera" => value(camera.constr; DONT_ENUM);
         "Microphone" => value(microphone.constr; DONT_ENUM);
         "SharedObject" => value(shared_object.constr; DONT_ENUM);
-        "ContextMenuItem" => value(context_menu_item.constr; DONT_ENUM);
-        "ContextMenu" => value(context_menu.constr; DONT_ENUM);
-        "Error" => value(error.constr; DONT_ENUM);
-        "AsSetupError" => value(as_setup_error.constr; DONT_ENUM);
+        "ContextMenuItem" => value(null; DONT_ENUM); // Actually in globals.as, reserve the spot here
+        "ContextMenu" => value(null; DONT_ENUM); // Actually in globals.as, reserve the spot here
+        "Error" => value(null; DONT_ENUM); // Actually in globals.as, reserve the spot here
+        "AsSetupError" => value(null; DONT_ENUM); // Actually in globals.as, reserve the spot here
         "AssetCache" => value(asset_cache.constr; DONT_ENUM);
         "RemoteLSOUsage" => value(remote_lso_usage.constr; DONT_ENUM);
 
@@ -712,7 +674,8 @@ pub fn create_globals<'gc>(
         "Accessibility" => value(accessibility; DONT_ENUM);
         "SoundCodec" => value(sound_codec; DONT_ENUM);
         "System" => value(system; DONT_ENUM);
-        "flash" => value(flash; DONT_ENUM | VERSION_8);
+        // The version flag is applied by playerglobal after initializing the package.
+        "flash" => value(flash; DONT_ENUM);
         "textRenderer" => value(text_renderer.constr);
         "LocalConnection" => value(local_connection.constr; DONT_ENUM);
         "MovieClipLoader" => value(movie_clip_loader.constr; DONT_ENUM);
@@ -770,9 +733,9 @@ pub fn create_globals<'gc>(
 
     // flash.geom
     let decls = declare_properties! {
-        "Rectangle" => value(rectangle.constr);
-        "Point" => value(point.constr);
-        "Matrix" => value(matrix.constr);
+        "Rectangle" => value(null); // Actually in globals.as, reserve the spot here
+        "Point" => value(null); // Actually in globals.as, reserve the spot here
+        "Matrix" => value(null); // Actually in globals.as, reserve the spot here
         "ColorTransform" => value(color_transform.constr);
         "Transform" => value(transform.constr);
     };
@@ -810,27 +773,8 @@ pub fn create_globals<'gc>(
         SystemPrototypes {
             object: object.proto,
             object_constructor: object.constr,
-            movie_clip: movie_clip.proto,
-            text_format: text_format.proto,
-            array: array.proto,
-            array_constructor: array.constr,
-            xml_node_constructor: xmlnode.constr,
-            xml_constructor: xml.constr,
-            matrix_constructor: matrix.constr,
-            point_constructor: point.constr,
-            rectangle: rectangle.proto,
-            rectangle_constructor: rectangle.constr,
-            transform_constructor: transform.constr,
-            shared_object_constructor: shared_object.constr,
-            color_transform_constructor: color_transform.constr,
-            context_menu_constructor: context_menu.constr,
-            context_menu_item_constructor: context_menu_item.constr,
-            date_constructor: date.constr,
-            bitmap_data: bitmap_data.proto,
-            file_reference: file_reference.proto,
         },
         globals,
-        broadcaster_fns,
     )
 }
 

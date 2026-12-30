@@ -1,8 +1,9 @@
 import { replaceInFileSync } from "replace-in-file";
 import fs from "fs";
 import postcss from "postcss";
+import autoprefixer from "autoprefixer";
 import cssnanoPlugin from "cssnano";
-// @ts-expect-error TS7016 We don't care about the types, if it doesn't work that's fine
+import advancedPreset from "cssnano/presets/advanced";
 import postcssNesting from "postcss-nesting";
 
 const originalCss = fs
@@ -11,9 +12,8 @@ const originalCss = fs
 
 const processor = postcss([
     postcssNesting,
-    cssnanoPlugin({
-        preset: ["advanced", { autoprefixer: { add: true } }],
-    }),
+    autoprefixer,
+    cssnanoPlugin({ preset: advancedPreset }),
 ]);
 processor
     .process(originalCss, { from: "src/internal/ui/static-styles.css" })

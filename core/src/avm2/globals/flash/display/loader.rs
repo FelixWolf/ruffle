@@ -5,7 +5,7 @@ use indexmap::IndexMap;
 
 use crate::avm2::ClassObject;
 use crate::avm2::activation::Activation;
-use crate::avm2::error::make_error_2007;
+use crate::avm2::error::{make_error_2007, make_error_2146};
 use crate::avm2::globals::flash::display::display_object::initialize_for_allocator;
 use crate::avm2::globals::slots::flash_display_loader as loader_slots;
 use crate::avm2::globals::slots::flash_net_url_request as url_request_slots;
@@ -18,13 +18,13 @@ use crate::avm2::value::Value;
 use crate::avm2::{Error, Object};
 use crate::avm2_stub_method;
 use crate::backend::navigator::{NavigationMethod, Request};
+use crate::config::NetworkingAccessMode;
 use crate::display_object::LoaderDisplay;
 use crate::display_object::MovieClip;
 use crate::loader::LoadManager;
 use crate::loader::MovieLoaderVMData;
-use crate::tag_utils::SwfMovie;
+use crate::tag_utils::{SwfMovie, SwfMovieData};
 use ruffle_common::tag_utils::LoadBytesInfo;
-use std::sync::Arc;
 
 pub fn loader_allocator<'gc>(
     class: ClassObject<'gc>,
@@ -42,10 +42,13 @@ pub fn loader_allocator<'gc>(
     // Some LoaderInfo properties (such as 'bytesLoaded' and 'bytesTotal') are always
     // accessible, even before the 'init' event has fired. Using an empty movie gives
     // us the correct value (0) for them.
-    let movie = &activation.context.root_swf;
+    let movie = *activation.context.root_swf;
     let loader_info = LoaderInfoObject::not_yet_loaded(
         activation,
-        Arc::new(SwfMovie::empty(movie.version(), Some(movie.url().into()))),
+        SwfMovie::new(
+            activation.gc(),
+            SwfMovieData::empty(movie.version(), Some(movie.url().into())),
+        ),
         Some(loader),
         None,
         false,
@@ -77,6 +80,10 @@ pub fn load<'gc>(
 
     let loader_info = loader_info.as_loader_info_object().unwrap();
 
+    if activation.context.allow_networking == NetworkingAccessMode::None {
+        return Err(make_error_2146(activation, "Loader.load"));
+    }
+
     if loader_info.init_event_fired() {
         // FIXME: When calling load/loadBytes, then calling load/loadBytes again
         // before the `init` event is fired, the first load is cancelled.
@@ -94,14 +101,22 @@ pub fn load<'gc>(
     // This is a dummy MovieClip, which will get overwritten in `Loader`
     let movie = &activation.context.root_swf;
     let content = MovieClip::new(
-        Arc::new(SwfMovie::empty(movie.version(), Some(movie.url().into()))),
+        SwfMovie::new(
+            activation.gc(),
+            SwfMovieData::empty(movie.version(), Some(movie.url().into())),
+        ),
         activation.gc(),
     );
 
-    // Update the LoaderStream - we still have a fake SwfMovie, but we now have the real target clip.
+    // Update the LoaderStream - we still have a fake SwfMovieData, but we now have the real target clip.
     loader_info.set_loader_stream(
         LoaderStream::NotYetLoaded(
-            Arc::new(SwfMovie::empty(movie.version(), Some(movie.url().into()))),
+            // TODO should we be reusing the SwfMovie allocated earlier for the
+            // dummy MC?
+            SwfMovie::new(
+                activation.gc(),
+                SwfMovieData::empty(movie.version(), Some(movie.url().into())),
+            ),
             Some(content.into()),
             false,
         ),
@@ -273,7 +288,10 @@ pub fn load_bytes<'gc>(
     // This is a dummy MovieClip, which will get overwritten in `Loader`
     let movie = &activation.context.root_swf;
     let content = MovieClip::new(
-        Arc::new(SwfMovie::empty(movie.version(), Some(movie.url().into()))),
+        SwfMovie::new(
+            activation.gc(),
+            SwfMovieData::empty(movie.version(), Some(movie.url().into())),
+        ),
         activation.gc(),
     );
 
@@ -325,4 +343,13 @@ pub fn unload<'gc>(
     loader_info.unload(activation.context);
 
     Ok(Value::Undefined)
+}
+
+pub fn unload_and_stop<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    this: Value<'gc>,
+    args: FunctionArgs<'_, 'gc>,
+) -> Result<Value<'gc>, Error<'gc>> {
+    avm2_stub_method!(activation, "flash.display.Loader", "unloadAndStop");
+    unload(activation, this, args)
 }

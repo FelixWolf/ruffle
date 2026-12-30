@@ -7,6 +7,7 @@ use crate::avm2::error::{
     make_error_1115,
 };
 use crate::avm2::function::{FunctionArgs, exec};
+use crate::avm2::index::ArrayIndex;
 use crate::avm2::object::{NamespaceObject, Object, TObject};
 use crate::avm2::property::Property;
 use crate::avm2::script::TranslationUnit;
@@ -18,6 +19,7 @@ use gc_arena::Collect;
 use num_bigint::BigInt;
 use num_traits::{ToPrimitive, Zero};
 use ruffle_macros::istr;
+use std::hash::{Hash, Hasher};
 use std::mem::size_of;
 use swf::avm2::types::DefaultValue as AbcDefaultValue;
 
@@ -147,23 +149,6 @@ impl From<u32> for Value<'_> {
             Value::Integer(value)
         } else {
             Value::Number(value as f64)
-        }
-    }
-}
-
-impl PartialEq for Value<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Value::Undefined, Value::Undefined) => true,
-            (Value::Null, Value::Null) => true,
-            (Value::Bool(a), Value::Bool(b)) => a == b,
-            (Value::Number(a), Value::Number(b)) => a == b,
-            (Value::Number(a), Value::Integer(b)) => *a == *b as f64,
-            (Value::Integer(a), Value::Number(b)) => *a as f64 == *b,
-            (Value::Integer(a), Value::Integer(b)) => a == b,
-            (Value::String(a), Value::String(b)) => a == b,
-            (Value::Object(a), Value::Object(b)) => Object::ptr_eq(*a, *b),
-            _ => false,
         }
     }
 }
@@ -658,15 +643,12 @@ impl<'gc> Value<'gc> {
 
     // If the current value represents an index (a unsigned integer less than u32::MAX),
     // then return that value. Returns None otherwise.
-    pub fn try_as_index(&self) -> Option<usize> {
-        Some(match self {
-            value @ Value::Integer(num) if value.is_u32() => *num as usize,
-            value @ Value::Number(num) if value.is_u32() && *num < u32::MAX as f64 => {
-                assert!(num.is_finite());
-                *num as usize
-            }
-            _ => return None,
-        })
+    pub fn try_as_index(&self) -> Option<ArrayIndex> {
+        match self {
+            Value::Integer(num) => ArrayIndex::from_i32(*num),
+            Value::Number(num) => ArrayIndex::from_f64(*num),
+            _ => None,
+        }
     }
 
     /// Yields `true` if the given value is an unboxed primitive value.
@@ -994,49 +976,15 @@ impl<'gc> Value<'gc> {
                     // avmplus has a special case for XML and XMLList objects, so we need one as well
                     // https://github.com/adobe/avmplus/blob/858d034a3bd3a54d9b70909386435cf4aec81d21/core/Toplevel.cpp#L629-L634
                     if (object.as_xml_object().is_some() || object.as_xml_list_object().is_some())
-                        && multiname.contains_public_namespace()
+                        && multiname.contains_public_unnamed_namespace()
                     {
                         return object.get_property_local(multiname, activation);
                     }
-
-                    // References to builtin methods remember whether an isolated movie obtained
-                    // them, so these must not be mixed up with those of the host.
-                    let cached = object.get_bound_method(disp_id);
-                    if let Some(bound_method) = cached {
-                        let isolated = crate::isolation::principal_for_reference(
-                            bound_method.executable().as_method(),
-                            activation,
-                        )
-                        .is_some();
-                        if isolated == bound_method.isolated_by().is_some() {
-                            return Ok(bound_method.into());
-                        }
-                    }
-
-                    let bound_method = vtable
-                        .make_bound_method(activation, *self, disp_id)
-                        .expect("Method should exist");
-
-                    // TODO: Bound methods should be cached on the Method in a
-                    // WeakKeyHashMap<Value, FunctionObject>, not on the Object
-                    if cached.is_none()
-                        && (bound_method.isolated_by().is_none()
-                            || crate::isolation::is_owned_by_isolated(object))
-                    {
-                        object.install_bound_method(activation.gc(), disp_id, bound_method);
-                    }
-
-                    Ok(bound_method.into())
-                } else {
-                    let bound_method = vtable
-                        .make_bound_method(activation, *self, disp_id)
-                        .expect("Method should exist");
-
-                    // TODO: Bound methods should be cached on the Method in a
-                    // WeakKeyHashMap<Value, FunctionObject>, not on the Object
-
-                    Ok(bound_method.into())
                 }
+
+                let bound_method = vtable.get_or_init_bound_method(activation, *self, disp_id);
+
+                Ok(bound_method.into())
             }
             Some(Property::Virtual { get: Some(get), .. }) => {
                 self.call_method_with_args(get, FunctionArgs::empty(), activation)
@@ -1120,7 +1068,7 @@ impl<'gc> Value<'gc> {
                 if let Some(object) = self.as_object() {
                     // Similar to the get_property special case for XML/XMLList.
                     if (object.as_xml_object().is_some() || object.as_xml_list_object().is_some())
-                        && multiname.contains_public_namespace()
+                        && multiname.contains_public_unnamed_namespace()
                     {
                         return object.set_property_local(multiname, value, activation);
                     }
@@ -1336,15 +1284,6 @@ impl<'gc> Value<'gc> {
         arguments: FunctionArgs<'_, 'gc>,
         activation: &mut Activation<'_, 'gc>,
     ) -> Result<Value<'gc>, Error<'gc>> {
-        // TODO: Bound methods should be cached on the Method in a
-        // WeakKeyHashMap<Value, FunctionObject>, not on the Object
-        if let Some(object) = self.as_object()
-            && let Some(bound_method) = object.get_bound_method(id)
-            && bound_method.isolated_by().is_none()
-        {
-            return bound_method.call(activation, *self, arguments);
-        }
-
         let vtable = self.vtable(activation);
 
         let full_method = vtable.get_full_method(id).expect("Method should exist");
@@ -1362,15 +1301,10 @@ impl<'gc> Value<'gc> {
             );
         }
 
-        let bound_method = VTable::bind_method(activation.context, *self, full_method);
+        // Slow path: This method requires an `arguments` object, which means
+        // we need to allocate a `FunctionObject`.
 
-        // TODO: Bound methods should be cached on the Method in a
-        // WeakKeyHashMap<Value, FunctionObject>, not on the Object
-        if let Some(object) = self.as_object() {
-            if object.get_bound_method(id).is_none() {
-                object.install_bound_method(activation.gc(), id, bound_method);
-            }
-        }
+        let bound_method = vtable.get_or_init_bound_method(activation, *self, id);
 
         bound_method.call(activation, *self, arguments)
     }
@@ -1400,7 +1334,7 @@ impl<'gc> Value<'gc> {
                         // Similar to the get_property special case for XML/XMLList.
                         if (object.as_xml_object().is_some()
                             || object.as_xml_list_object().is_some())
-                            && multiname.contains_public_namespace()
+                            && multiname.contains_public_unnamed_namespace()
                         {
                             return object.delete_property_local(activation, multiname);
                         }
@@ -1810,16 +1744,28 @@ impl<'gc> Value<'gc> {
 
     /// Implements the strict-equality `===` check for AVM2.
     pub fn strict_eq(&self, other: &Value<'gc>) -> bool {
-        if self == other {
-            true
-        } else {
-            // TODO - this should apply to (Array/Vector).indexOf, and possibility more places as well
-            if let Some(xml1) = self.as_object().and_then(|obj| obj.as_xml_object())
-                && let Some(xml2) = other.as_object().and_then(|obj| obj.as_xml_object())
-            {
-                return E4XNode::ptr_eq(xml1.node(), xml2.node());
+        match (self, other) {
+            (Value::Undefined, Value::Undefined) => true,
+            (Value::Null, Value::Null) => true,
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Number(a), Value::Number(b)) => a == b,
+            (Value::Number(a), Value::Integer(b)) => *a == *b as f64,
+            (Value::Integer(a), Value::Number(b)) => *a as f64 == *b,
+            (Value::Integer(a), Value::Integer(b)) => a == b,
+            (Value::String(a), Value::String(b)) => a == b,
+            (Value::Object(a), Value::Object(b)) => {
+                let self_xml = self.as_object().and_then(|obj| obj.as_xml_object());
+                let other_xml = other.as_object().and_then(|obj| obj.as_xml_object());
+
+                // Two `XML` objects are considered equal if they point to the
+                // same node.
+                if let (Some(self_xml), Some(other_xml)) = (self_xml, other_xml) {
+                    E4XNode::ptr_eq(self_xml.node(), other_xml.node())
+                } else {
+                    Object::ptr_eq(*a, *b)
+                }
             }
-            false
+            _ => false,
         }
     }
 
@@ -1887,6 +1833,10 @@ impl<'gc> Value<'gc> {
             (Value::String(a), Value::String(b)) => Ok(a == b),
             (Value::Bool(a), Value::Bool(b)) => Ok(a == b),
             (Value::Object(a), Value::Object(b)) => Ok(Object::ptr_eq(*a, *b)),
+            // Unlike other objects, namespaces aren't converted to primitives.
+            (Value::Object(o), _) | (_, Value::Object(o)) if o.as_namespace_object().is_some() => {
+                Ok(false)
+            }
             (Value::Undefined, Value::Null) => Ok(true),
             (Value::Null, Value::Undefined) => Ok(true),
             (Value::Number(_) | Value::Integer(_), Value::String(_)) => {
@@ -1986,6 +1936,70 @@ impl<'gc> Value<'gc> {
                 Ok(Some(a < b))
             }
             _ => abstract_lt_slow(self, other, activation),
+        }
+    }
+}
+
+#[derive(Clone, Collect, Copy)]
+#[collect(no_drop)]
+pub struct ValueKey<'gc>(pub Value<'gc>);
+
+impl PartialEq for ValueKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self.0, other.0) {
+            (Value::Undefined, Value::Undefined) => true,
+            (Value::Null, Value::Null) => true,
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Number(a), Value::Number(b)) => {
+                // The behavior here is very odd in FP, see the
+                // `avm2/weird_number_bound_methods` test. This behavior is
+                // close enough for now.
+                a.to_bits() == b.to_bits()
+            }
+            (Value::Integer(a), Value::Integer(b)) => a == b,
+            (Value::String(a), Value::String(b)) => {
+                // This actually uses pointer equality! This means that
+                // "a" + "bc" and "abc" are considered different strings, since
+                // the former isn't interned.
+                AvmString::ptr_eq(&a, &b)
+            }
+            (Value::Object(a), Value::Object(b)) => Object::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ValueKey<'_> {}
+
+impl Hash for ValueKey<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self.0 {
+            Value::Undefined => {
+                state.write_u8(0);
+            }
+            Value::Null => {
+                state.write_u8(1);
+            }
+            Value::Bool(b) => {
+                state.write_u8(2);
+                state.write_u8(b as u8);
+            }
+            Value::Number(n) => {
+                state.write_u8(3);
+                state.write_u64(n.to_bits());
+            }
+            Value::Integer(i) => {
+                state.write_u8(4);
+                state.write_i32(i);
+            }
+            Value::String(s) => {
+                state.write_u8(5);
+                state.write_usize(s.as_ptr() as usize);
+            }
+            Value::Object(o) => {
+                state.write_u8(6);
+                state.write_usize(o.as_ptr() as usize);
+            }
         }
     }
 }

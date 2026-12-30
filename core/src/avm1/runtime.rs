@@ -1,7 +1,8 @@
+use crate::avm1;
 use crate::avm1::function::ExecutionReason;
-use crate::avm1::globals::as_broadcaster::BroadcasterFunctions;
-use crate::avm1::globals::{as_broadcaster, create_globals};
-use crate::avm1::object::stage_object;
+use crate::avm1::globals::create_globals;
+use crate::avm1::globals::object::broadcast_internal;
+use crate::avm1::object::{ObjectWeak, stage_object};
 use crate::avm1::property_map::PropertyMap;
 use crate::avm1::scope::Scope;
 use crate::avm1::{Activation, ActivationIdentifier, Error, Object, Value, scope};
@@ -12,7 +13,6 @@ use crate::display_object::{
 use crate::frame_lifecycle::FramePhase;
 use crate::string::{AvmString, StringContext};
 use crate::tag_utils::SwfSlice;
-use crate::{avm_debug, avm1};
 use gc_arena::{Collect, Gc, Mutation};
 use std::borrow::Cow;
 use swf::avm1::read::Reader;
@@ -32,9 +32,6 @@ struct GlobalEnv<'gc> {
     /// System built-ins that we use internally to construct new objects.
     prototypes: avm1::globals::SystemPrototypes<'gc>,
 
-    /// Cached functions for the AsBroadcaster.
-    broadcaster_functions: BroadcasterFunctions<'gc>,
-
     /// The mappings between symbol names and constructors registered
     /// with `Object.registerClass()`. This is either case-sensitive or case-insensitive.
     constructor_registry: PropertyMap<'gc, Object<'gc>>,
@@ -42,11 +39,10 @@ struct GlobalEnv<'gc> {
 
 impl<'gc> GlobalEnv<'gc> {
     fn create(context: &mut StringContext<'gc>) -> Self {
-        let (prototypes, globals, broadcaster_functions) = create_globals(context);
+        let (prototypes, globals) = create_globals(context);
         Self {
             global_scope: Gc::new(context.gc(), Scope::from_global_object(globals)),
             prototypes,
-            broadcaster_functions,
             constructor_registry: PropertyMap::new(),
         }
     }
@@ -108,8 +104,10 @@ pub struct Avm1<'gc> {
     /// More examples of this are in the movieclip_invalid_get_bounds_X tests.
     use_new_invalid_bounds_value: bool,
 
-    #[cfg(feature = "avm_debug")]
-    pub debug_output: bool,
+    /// The prototype objects that the lazily defined properties of a native
+    /// class have already been defined on, see
+    /// `avm1::property_decl::define_lazy_proto_properties`.
+    lazy_initialized_prototypes: Vec<ObjectWeak<'gc>>,
 }
 
 impl<'gc> Avm1<'gc> {
@@ -129,9 +127,8 @@ impl<'gc> Avm1<'gc> {
             has_mouse_listener: false,
             clip_exec_list: None,
 
-            #[cfg(feature = "avm_debug")]
-            debug_output: false,
             use_new_invalid_bounds_value: false,
+            lazy_initialized_prototypes: Vec::new(),
         }
     }
 
@@ -189,9 +186,8 @@ impl<'gc> Avm1<'gc> {
         }
 
         let constant_pool = context.avm1.constant_pool;
-        // Let's do this once for swf 6 (case sensitive) and once for swf 7 (case insensitive),
-        // as we keep separate _global objects around for those two cases.
-        for swf_version in [6, 7] {
+        // Initialize the playerglobal SWF in both case-sensitive and case-insensitive environments.
+        for swf_version in [6, 8] {
             let mut child_activation = Activation::from_action(
                 context,
                 ActivationIdentifier::root("playerglobal"),
@@ -212,7 +208,7 @@ impl<'gc> Avm1<'gc> {
     /// Add a stack frame that executes code in initializer scope.
     ///
     /// This creates a new frame stack.
-    pub fn run_with_stack_frame_for_display_object<'a, F, R>(
+    pub fn run_with_stack_frame_for_display_object<F, R>(
         active_clip: DisplayObject<'gc>,
         action_context: &mut UpdateContext<'gc>,
         function: F,
@@ -329,9 +325,7 @@ impl<'gc> Avm1<'gc> {
             .unwrap();
 
         let has_listener =
-            as_broadcaster::broadcast_internal(broadcaster, args, method, &mut activation)
-                .unwrap_or(false);
-        drop(activation);
+            broadcast_internal(broadcaster, args, method, &mut activation).unwrap_or(false);
 
         if &broadcaster_name == b"Mouse" {
             context.avm1.has_mouse_listener = has_listener;
@@ -376,19 +370,14 @@ impl<'gc> Avm1<'gc> {
     }
 
     pub fn push(&mut self, value: Value<'gc>) {
-        avm_debug!(self, "Stack push {}: {value:?}", self.stack.len());
         self.stack.push(value);
     }
 
     pub fn pop(&mut self) -> Value<'gc> {
-        let value = self.stack.pop().unwrap_or_else(|| {
+        self.stack.pop().unwrap_or_else(|| {
             tracing::warn!("Avm1::pop: Stack underflow");
             Value::Undefined
-        });
-
-        avm_debug!(self, "Stack pop {}: {value:?}", self.stack.len());
-
-        value
+        })
     }
 
     #[inline(always)]
@@ -437,14 +426,6 @@ impl<'gc> Avm1<'gc> {
 
     pub fn set_max_recursion_depth(&mut self, max_recursion_depth: u16) {
         self.max_recursion_depth = max_recursion_depth
-    }
-
-    pub fn broadcaster_functions(&self, swf_version: u8) -> BroadcasterFunctions<'gc> {
-        if Self::is_case_sensitive(swf_version) {
-            self.env_case_sensitive.broadcaster_functions
-        } else {
-            self.env_case_insensitive.broadcaster_functions
-        }
     }
 
     /// The Flash Player version we're emulating.
@@ -644,24 +625,44 @@ impl<'gc> Avm1<'gc> {
         self.use_new_invalid_bounds_value = true;
     }
 
-    #[cfg(feature = "avm_debug")]
-    #[inline]
-    pub fn show_debug_output(&self) -> bool {
-        self.debug_output
+    /// Marks `proto` as having got the lazily defined properties of a native
+    /// class, returning whether it didn't have them yet.
+    pub fn mark_lazy_proto_initialized(&mut self, mc: &Mutation<'gc>, proto: Object<'gc>) -> bool {
+        let initialized = &mut self.lazy_initialized_prototypes;
+        initialized.retain(|p| p.upgrade(mc).is_some());
+        if initialized
+            .iter()
+            .any(|p| p.upgrade(mc).is_some_and(|p| Object::ptr_eq(p, proto)))
+        {
+            return false;
+        }
+        initialized.push(proto.as_weak());
+        true
     }
 
-    #[cfg(not(feature = "avm_debug"))]
-    pub const fn show_debug_output(&self) -> bool {
-        false
-    }
+    /// Handle errors raised by deferred AMF0 Date constructors.
+    ///
+    /// Flash reports thrown values from these constructors as undefined and
+    /// recursion-limit errors as a stack-overflow warning. Keep this behavior
+    /// scoped to this path; ordinary AVM1 recursion errors use the generic
+    /// error handler.
+    pub fn handle_deferred_date_constructor_error(
+        activation: &mut Activation<'_, 'gc>,
+        error: Error<'gc>,
+    ) {
+        let error = match error {
+            Error::ThrownValue(_) => Error::ThrownValue(Value::Undefined),
+            error => error,
+        };
 
-    #[cfg(feature = "avm_debug")]
-    pub fn set_show_debug_output(&mut self, visible: bool) {
-        self.debug_output = visible;
+        match error {
+            Error::FunctionRecursionLimit(_) => {
+                activation.context.avm_warning("Stack overflow");
+                activation.context.avm1.halt();
+            }
+            error => Self::handle_error(activation, error),
+        }
     }
-
-    #[cfg(not(feature = "avm_debug"))]
-    pub const fn set_show_debug_output(&self, _visible: bool) {}
 
     pub fn handle_error(activation: &mut Activation<'_, 'gc>, error: Error<'gc>) {
         match &error {

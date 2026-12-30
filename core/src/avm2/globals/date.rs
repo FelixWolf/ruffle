@@ -149,11 +149,11 @@ impl<'builder, 'activation_a, 'gc, T: TimeZone> DateAdjustment<'builder, 'activa
         let second = self.check_value(self.second, current.second())?;
         let millisecond = self.check_value(self.millisecond, current.timestamp_subsec_millis())?;
 
-        let duration = Duration::try_days(day - 1)?
-            + Duration::try_hours(hour)?
-            + Duration::try_minutes(minute)?
-            + Duration::try_seconds(second)?
-            + Duration::try_milliseconds(millisecond)?;
+        let duration = Duration::try_days(day.checked_sub(1)?)?
+            .checked_add(&Duration::try_hours(hour)?)?
+            .checked_add(&Duration::try_minutes(minute)?)?
+            .checked_add(&Duration::try_seconds(second)?)?
+            .checked_add(&Duration::try_milliseconds(millisecond)?)?;
 
         if let LocalResult::Single(Some(result)) = current
             .timezone()
@@ -208,7 +208,7 @@ pub fn init<'gc>(
     let this = this.as_date_object().unwrap();
 
     let timestamp = args.get_optional(0).unwrap_or(Value::Undefined);
-    if timestamp != Value::Undefined {
+    if !matches!(timestamp, Value::Undefined) {
         if args.len() > 1 {
             let timezone = activation.context.locale.get_timezone();
 
@@ -286,11 +286,10 @@ pub fn _set_time<'gc>(
     let this = this.as_date_object().unwrap();
 
     let new_time = args.get_f64(0);
-    if new_time.is_finite() {
-        let time = Utc
-            .timestamp_millis_opt(new_time as i64)
-            .single()
-            .expect("Found ambiguous timestamp for current time zone");
+
+    if new_time.is_finite()
+        && let LocalResult::Single(time) = Utc.timestamp_millis_opt(new_time as i64)
+    {
         this.set_date_time(Some(time));
         Ok((time.timestamp_millis() as f64).into())
     } else {

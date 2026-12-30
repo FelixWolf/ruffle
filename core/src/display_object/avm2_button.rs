@@ -1,5 +1,3 @@
-use super::container::dispatch_added_to_stage_event;
-use super::dispatch_added_event_only;
 use super::interactive::Avm2MousePick;
 use crate::avm1::Object as Avm1Object;
 use crate::avm2::{
@@ -10,15 +8,19 @@ use crate::backend::audio::AudioManager;
 use crate::backend::ui::MouseCursor;
 use crate::context::{RenderContext, UpdateContext};
 use crate::display_object::avm1_button::{ButtonState, ButtonTracking};
-use crate::display_object::container::{dispatch_added_event, dispatch_removed_event};
+use crate::display_object::container::{
+    TDisplayObjectContainer, dispatch_added_event, dispatch_added_event_only,
+    dispatch_added_to_stage_event, dispatch_removed_event,
+};
 use crate::display_object::interactive::{InteractiveObjectBase, TInteractiveObject};
-use crate::display_object::{BoundsMode, DisplayObjectBase, MovieClip};
+use crate::display_object::{
+    BoundsMode, DisplayObject, DisplayObjectBase, HitTestOptions, MovieClip, TDisplayObject,
+};
 use crate::events::{ClipEvent, ClipEventResult};
 use crate::frame_lifecycle::{
     broadcast_frame_constructed, broadcast_frame_exited, catchup_display_object_to_frame,
 };
-use crate::prelude::*;
-use crate::tag_utils::{SwfMovie, SwfSlice};
+use crate::tag_utils::SwfMovie;
 use crate::vminterface::Instantiator;
 use core::fmt;
 use either::Either;
@@ -27,8 +29,9 @@ use gc_arena::lock::Lock;
 use gc_arena::{Collect, Gc, Mutation};
 use ruffle_common::utils::HasPrefixField;
 use ruffle_render::filters::Filter;
+use ruffle_render::matrix::Matrix;
 use std::cell::{Cell, RefCell};
-use std::sync::Arc;
+use swf::{CharacterId, Point, Rectangle, Twips};
 
 #[derive(Clone, Collect, Copy)]
 #[collect(no_drop)]
@@ -48,7 +51,7 @@ impl fmt::Debug for Avm2Button<'_> {
 pub struct Avm2ButtonData<'gc> {
     base: InteractiveObjectBase<'gc>,
 
-    shared: Gc<'gc, ButtonShared>,
+    shared: Gc<'gc, ButtonShared<'gc>>,
 
     /// The display object tree to render when the button is in the UP state.
     up_state: Lock<Option<DisplayObject<'gc>>>,
@@ -102,7 +105,7 @@ pub struct Avm2ButtonData<'gc> {
 impl<'gc> Avm2Button<'gc> {
     pub fn from_swf_tag(
         button: &swf::Button,
-        source_movie: &SwfSlice,
+        movie: SwfMovie<'gc>,
         context: &mut UpdateContext<'gc>,
         construct_blank_states: bool,
     ) -> Self {
@@ -113,7 +116,7 @@ impl<'gc> Avm2Button<'gc> {
                 shared: Gc::new(
                     context.gc(),
                     ButtonShared {
-                        swf: source_movie.movie.clone(),
+                        swf: movie,
                         id: button.id,
                         cell: RefCell::new(ButtonSharedMut {
                             records: button.records.clone(),
@@ -145,7 +148,7 @@ impl<'gc> Avm2Button<'gc> {
         ))
     }
 
-    pub fn empty_button(context: &mut UpdateContext<'gc>, movie: Arc<SwfMovie>) -> Self {
+    pub fn empty_button(context: &mut UpdateContext<'gc>, movie: SwfMovie<'gc>) -> Self {
         let button_record = swf::Button {
             id: 0,
             is_track_as_menu: false,
@@ -153,7 +156,7 @@ impl<'gc> Avm2Button<'gc> {
             actions: Vec::new(),
         };
 
-        Self::from_swf_tag(&button_record, &movie.into(), context, false)
+        Self::from_swf_tag(&button_record, movie, context, false)
     }
 
     pub fn instantiate(self, mc: &Mutation<'gc>) -> Self {
@@ -207,7 +210,7 @@ impl<'gc> Avm2Button<'gc> {
             if record.states.contains(swf_state) {
                 match context
                     .library
-                    .library_for_movie_mut(movie.clone())
+                    .library_for_movie_mut(movie)
                     .instantiate_by_id(record.id, context.gc_context)
                 {
                     Some(child) => {
@@ -239,9 +242,7 @@ impl<'gc> Avm2Button<'gc> {
         // this would be done in the `DisplayObject` constructor, but SimpleButton does
         // not have children in the normal DisplayObjectContainer sense.
 
-        if children.len() == 1 {
-            let child = children.first().cloned().unwrap().0;
-
+        if let &[(child, _)] = children.as_slice() {
             child.set_parent(context, Some(self.into()));
             child.post_instantiation(context, None, Instantiator::Movie, false);
             catchup_display_object_to_frame(context, child);
@@ -332,7 +333,7 @@ impl<'gc> Avm2Button<'gc> {
         state: swf::ButtonState,
         child: Option<DisplayObject<'gc>>,
     ) {
-        let child_was_on_stage = child.map(|c| c.is_on_stage(context)).unwrap_or(false);
+        let child_was_on_stage = child.is_some_and(|c| c.is_on_stage(context));
         let old_state_child = self.get_state_child(state);
         let is_cur_state = swf::ButtonState::from(self.0.state.get()) == state;
 
@@ -422,8 +423,8 @@ impl<'gc> TDisplayObject<'gc> for Avm2Button<'gc> {
         self.0.shared.id
     }
 
-    fn movie(self) -> Arc<SwfMovie> {
-        self.0.shared.swf.clone()
+    fn movie(self) -> SwfMovie<'gc> {
+        self.0.shared.swf
     }
 
     fn post_instantiation(
@@ -762,6 +763,10 @@ impl<'gc> TInteractiveObject<'gc> for Avm2Button<'gc> {
     ) -> Avm2MousePick<'gc> {
         // The button is hovered if the mouse is over any child nodes.
         if self.visible() && self.mouse_enabled() {
+            if !self.global_in_scroll_rect(point) {
+                return Avm2MousePick::Miss;
+            }
+
             let state_child = self.get_state_child(self.0.state.get().into());
 
             if let Some(state_child) = state_child {
@@ -818,9 +823,9 @@ impl<'gc> TInteractiveObject<'gc> for Avm2Button<'gc> {
 
 /// Data shared between all instances of a button.
 #[derive(Collect, Debug)]
-#[collect(require_static)]
-struct ButtonShared {
-    swf: Arc<SwfMovie>,
+#[collect(no_drop)]
+struct ButtonShared<'gc> {
+    swf: SwfMovie<'gc>,
     id: CharacterId,
     cell: RefCell<ButtonSharedMut>,
 }

@@ -6,12 +6,16 @@ class Test {
   static var OBJECT = Object;
   static var ARRAY = Array;
   static var FUNCTION = Function;
+  static var SHARED_OBJECT = SharedObject;
 
   static var AN_ARRAY = [];
   static var A_STRING = new String("hello world");
 
   static var A_BITMAP = new flash.display.BitmapData(10, 10);
   static var A_POINT = new flash.geom.Point(5, -5);
+  static var A_RECTANGLE = new flash.geom.Rectangle(-10, -20, 20, 40);
+  static var ANOTHER_RECTANGLE = new flash.geom.Rectangle(5, 10, 50, 50);
+  static var A_MATRIX = new flash.geom.Matrix(1, 2, 3, 4, 5, 6);
 
   static var A_BLUR_FILTER = new flash.filters.BevelFilter(5, 45);
   static var A_BEVEL_FILTER = new flash.filters.BlurFilter(10, 10, 2);
@@ -27,8 +31,25 @@ class Test {
     A_DROP_SHADOW_FILTER, A_GLOW_FILTER, A_GRADIENT_BEVEL_FILTER, A_GRADIENT_GLOW_FILTER
   ];
 
+  static var A_STYLE_SHEET = new TextField.StyleSheet();
+
+  static var A_FILE_REFERENCE = new flash.net.FileReference();
+  static var A_FILE_REFERENCE_LIST = new flash.net.FileReferenceList();
+  static var A_FILE_BROWSE_FILTER = [{
+    description: "debug-select-success",
+    extension: "*.txt"
+  }];
+
+  static var AN_XML_STRING = "<root attr=\"val\"><a>some text</a><b><c/></b></root>";
+  static var AN_XML = new XML(AN_XML_STRING);
+  static var AN_XML_NODE = AN_XML.firstChild; // force the root node to be created now.
+
+  static var POINT_CLASS = flash.geom.Point;
 
   static function main(current) {
+    var A_TRANSFORM = new flash.geom.Transform(current);
+    var textfieldOrig = current.createTextField("textfieldOrig", 100, 0, 0, 100, 50);
+
     var v;
 
     trace("### Testing weird prototypes...");
@@ -69,7 +90,14 @@ class Test {
     monkeyPatchClass(_global, "MovieClip");
     monkeyPatchClass(_global, "Button");
     monkeyPatchClass(_global, "TextField");
+    monkeyPatchClass(_global, "TextFormat");
     monkeyPatchClass(_global, "Video");
+    monkeyPatchClass(_global, "XML");
+    monkeyPatchClass(_global, "XMLNode");
+    monkeyPatchClass(_global, "SharedObject");
+    monkeyPatchClass(_global, "Date");
+
+    monkeyPatchClass(_global.flash.display, "BitmapData");
 
     monkeyPatchClass(_global.flash.filters, "BevelFilter");
     monkeyPatchClass(_global.flash.filters, "BlurFilter");
@@ -81,6 +109,16 @@ class Test {
     monkeyPatchClass(_global.flash.filters, "GradientBevelFilter");
     monkeyPatchClass(_global.flash.filters, "GradientGlowFilter");
     monkeyPatch(_global.flash, "filters", _global.flash.filters);
+
+    monkeyPatchClass(_global.flash.geom, "ColorTransform");
+    monkeyPatchClass(_global.flash.geom, "Matrix");
+    monkeyPatchClass(_global.flash.geom, "Point");
+    monkeyPatchClass(_global.flash.geom, "Rectangle");
+    monkeyPatchClass(_global.flash.geom, "Transform");
+    monkeyPatch(_global.flash, "geom", _global.flash.geom);
+
+    monkeyPatchClass(_global.flash.net, "FileReference");
+    monkeyPatch(_global.flash, "net", _global.flash.net);
 
     trace("// hiding flash.filters..."); 
     _global.ASSetPropFlags(_global.flash, "filters", 0x2000 /* version 9 */);
@@ -147,6 +185,12 @@ class Test {
     trace("// A_CONVOLUTION_FILTER.matrix");
     traceName(A_CONVOLUTION_FILTER.matrix);
 
+    trace("// Camera.names");
+    traceName(Camera.names);
+
+    trace("// Microphone.names");
+    traceName(Microphone.names);
+
     // TODO: test other Array-producing native APIs?
     // Hopefully they all behave identically.
 
@@ -157,7 +201,8 @@ class Test {
     traceName(current, "current");
 
     trace("// current.createTextField(...)");
-    traceName(current.createTextField("tf", 0, 0, 0, 100, 50));
+    var textfieldCustom = current.createTextField("textfieldCustom", 101, 0, 0, 100, 50);
+    traceName(textfieldCustom);
 
     trace("// current.createEmptyMovieClip(...)");
     v = current.createEmptyMovieClip("mc1", 1);
@@ -193,10 +238,202 @@ class Test {
     current.filters = [];
 
 
+    trace("");
+    trace("### Testing Rectangle");
+
+    // Rectangle-producing BitmapData methods tested in `avm1/bitmapdata_custom_rectangle`.
+
+    trace("// A_RECTANGLE.clone()");
+    traceName(A_RECTANGLE.clone());
+
+    trace("// A_RECTANGLE.union(ANOTHER_RECTANGLE)");
+    traceName(A_RECTANGLE.union(ANOTHER_RECTANGLE));
+
+    trace("// A_RECTANGLE.intersection(ANOTHER_RECTANGLE)");
+    traceName(A_RECTANGLE.intersection(ANOTHER_RECTANGLE));
+
+    trace("// clip.scrollRect");
+    clip.scrollRect = A_RECTANGLE;
+    traceName(clip.scrollRect, "clip.scrollRect");
+
+    trace("// clip.scale9Grid");
+    clip.scale9Grid = A_RECTANGLE;
+    traceName(clip.scale9Grid, "clip.scale9Grid");
+
+    trace("");
+    trace("### Testing Matrix");
+
+    trace("// A_MATRIX.clone()");
+    traceName(A_MATRIX.clone());
+
+    trace("// A_TRANSFORM.matrix");
+    traceName(A_TRANSFORM.matrix);
+
+    trace("");
+    trace("### Testing (Color)Transform");
+
+    trace("// clip.transform");
+    traceName(clip.transform);
+
+    trace("// A_TRANSFORM.colorTransform");
+    traceName(A_TRANSFORM.colorTransform);
+
+    trace("");
+    trace("### Testing Point");
+
+    trace("// A_DISPLACEMENT_MAP_FILTER.mapPoint");
+    traceName(A_DISPLACEMENT_MAP_FILTER.mapPoint);
+
+    trace("// A_MATRIX.transformPoint(A_POINT)");
+    traceName(A_MATRIX.transformPoint(A_POINT));
+
+    trace("// A_MATRIX.deltaTransformPoint(A_POINT)");
+    traceName(A_MATRIX.deltaTransformPoint(A_POINT));
+
+    trace("// A_POINT.clone()");
+    traceName(A_POINT.clone());
+
+    trace("// A_POINT.add(A_POINT)");
+    traceName(A_POINT.add(A_POINT));
+
+    trace("// A_POINT.subtract(A_POINT)");
+    traceName(A_POINT.subtract(A_POINT));
+
+    trace("// POINT_CLASS.polar(0, 0)");
+    traceName(POINT_CLASS.polar(0, 0));
+
+    trace("// POINT_CLASS.interpolate(A_POINT, A_POINT, 0)");
+    traceName(POINT_CLASS.interpolate(A_POINT, A_POINT, 0));
+
+    trace("// A_RECTANGLE.size");
+    traceName(A_RECTANGLE.size);
+
+    trace("// A_RECTANGLE.topLeft");
+    traceName(A_RECTANGLE.topLeft);
+
+    trace("// A_RECTANGLE.bottomRight");
+    traceName(A_RECTANGLE.bottomRight);
+
+
+    trace("");
+    trace("### Testing Bitmap");
+
+    trace("// A_DISPLACEMENT_MAP_FILTER.mapBitmap");
+    traceName(A_DISPLACEMENT_MAP_FILTER.mapBitmap);
+
+
+    trace("");
+    trace("### Testing TextFormat");
+    clip.textfield.setTextFormat(new TextFormat());
+
+    trace("// A_STYLE_SHEET.transform({})");
+    traceName(A_STYLE_SHEET.transform({}));
+
+    traceName(textfieldCustom, "textfieldCustom");
+    trace("// textfieldCustom.getNewTextFormat()");
+    traceName(textfieldCustom.getNewTextFormat());
+
+    trace("// clip.textfield.getTextFormat()");
+    traceName(clip.textfield.getTextFormat());
+
+    traceName(textfieldOrig, "textfieldOrig");
+    trace("// textfieldOrig.getTextFormat()");
+    traceName(textfieldOrig.getTextFormat());
+
+    trace("// textfieldOrig.getNewTextFormat()");
+    traceName(textfieldOrig.getNewTextFormat());
+
+    trace("");
+    trace("### Testing SharedObject");
+
+    trace("// SHARED_OBJECT.getLocal('test1')");
+    traceName(SHARED_OBJECT.getLocal("test1"));
+    
+    trace("// delete _global.SharedObject");
+    delete _global.SharedObject;
+    trace("// SHARED_OBJECT.getLocal('test1')");
+    traceName(SHARED_OBJECT.getLocal("test1"));
+    trace("// SHARED_OBJECT.getLocal('test2')");
+    traceName(SHARED_OBJECT.getLocal("test2"));
+
     // TODO: test other classes that can be instantiated by AVM1 builtins;
     // see the list in ruffle's `SystemPrototypes`.
 
-    fscommand("quit");
+    // TODO: test SharedObject serialization? (Date, XML, Array, Object)
+
+    // TODO: test Dates in FLV metadata?
+
+
+    trace("");
+    trace("### Testing Date");
+
+    A_FILE_REFERENCE.addListener({
+      onSelect: function(target) {
+        trace("FileReference.browse - onSelect");
+        Test.traceName(target.creationDate, "creationDate");
+        Test.traceName(target.modificationDate, "modificationDate");
+
+        Test.testFileReference();
+      }
+    });
+
+    trace("// A_FILE_REFERENCE.browse(A_FILE_BROWSE_FILTER)");
+    A_FILE_REFERENCE.browse(A_FILE_BROWSE_FILTER);
+  }
+
+  static function testFileReference() {
+    trace("");
+    trace("### Testing FileReference");
+
+    A_FILE_REFERENCE_LIST.addListener({
+      onSelect: function(target) {
+        trace("FileReferenceList.browse - onSelect");
+        Test.traceName(target.fileList, "fileList");
+        trace("target.fileList.length = " + target.fileList.length);
+        for (var i = 0; i < target.fileList.length; i++) {
+          Test.traceName(target.fileList[i], "fileList[" + i + "]");
+        }
+
+        Test.testXml();
+      }
+    });
+
+    trace("// A_FILE_REFERENCE_LIST.browse(A_FILE_BROWSE_FILTER)");
+    A_FILE_REFERENCE_LIST.browse(A_FILE_BROWSE_FILTER);
+  }
+
+  static function testXml() {
+    trace("");
+    trace("### Testing XML(Node)");
+
+    trace("// walkXmlNode(AN_XML)");
+    walkXmlNode(AN_XML, "");
+
+    trace("// new XMLSocket(); ...");
+    var socket = new XMLSocket();
+    socket.onConnect = function(status) {
+      trace("XMLSocket connected; status: " + status);
+    };
+    socket.onXML = function(data) {
+      trace("XMLSocket received XML data: '" + data + "'");
+      Test.walkXmlNode(data, "");
+    }
+    socket.onClose = function() {
+      trace("XMLSocket closed");
+      fscommand("quit");
+    }
+
+    trace("// Connecting to XMlSocket...");
+    socket.connect("localhost", 8001);
+  }
+
+  static function walkXmlNode(xml, indent) {
+    trace(indent + "- nodeName: " + xml.nodeName + "; class: " + xml.className);
+    var child = xml.firstChild;
+    while (child != null) {
+      walkXmlNode(child, indent + "  ");
+      child = child.nextSibling;
+    }
   }
 
   static function monkeyPatchClass(obj, name) {
@@ -218,6 +455,11 @@ class Test {
         case 1: return zuper(a[0]);
         case 2: return zuper(a[0], a[1]);
         case 3: return zuper(a[0], a[1], a[2]);
+        case 4: return zuper(a[0], a[1], a[2], a[3]);
+        case 5: return zuper(a[0], a[1], a[2], a[3], a[4]);
+        case 6: return zuper(a[0], a[1], a[2], a[3], a[4], a[5]);
+        case 7: return zuper(a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
+        case 8: return zuper(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
         // Add more if needed.
         default:
           trace("ERROR: too many arguments for constructor: " + a.length);

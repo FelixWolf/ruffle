@@ -7,7 +7,7 @@ use crate::avm2::property::{Property, PropertyClass};
 use crate::avm2::property_map::PropertyMap;
 use crate::avm2::scope::ScopeChain;
 use crate::avm2::traits::{Trait, TraitKind};
-use crate::avm2::value::Value;
+use crate::avm2::value::{Value, ValueKey};
 use crate::avm2::{Class, Multiname, Namespace, QName};
 use crate::context::UpdateContext;
 use crate::string::{AvmString, StringContext};
@@ -546,7 +546,7 @@ impl<'gc> VTable<'gc> {
         for interface in class.all_interfaces() {
             for interface_trait in interface.traits() {
                 let interface_name = interface_trait.name();
-                if !interface_name.namespace().is_public() {
+                if !interface_name.namespace().is_public_unnamed() {
                     let public_name = QName::new(internal_ns, interface_name.local_name());
                     if let Some(prop) = this.resolved_traits.get(public_name).copied() {
                         this.resolved_traits.insert(interface_name, prop);
@@ -558,58 +558,46 @@ impl<'gc> VTable<'gc> {
 
     /// Retrieve a bound instance method suitable for use as a value.
     ///
-    /// This returns the bound method object itself, as well as its dispatch
-    /// ID. You will need the additional properties in order to install the
-    /// method into your object.
-    ///
-    /// You should only call this method once per receiver/name pair, and cache
-    /// the result. Otherwise, code that relies on bound methods having stable
-    /// object identitities (e.g. `EventDispatcher.removeEventListener`) will
-    /// fail.
+    /// This returns the bound `FunctionObject` itself. If a bound method for
+    /// the given receiver and method has already been created, this method
+    /// will return the existing one instead of creating a new one.
     ///
     /// It is the caller's responsibility to ensure that the `receiver` passed
     /// to this method is not Value::Null or Value::Undefined.
-    pub fn make_bound_method(
+    pub fn get_or_init_bound_method(
         self,
         activation: &mut Activation<'_, 'gc>,
         receiver: Value<'gc>,
         disp_id: usize,
-    ) -> Option<FunctionObject<'gc>> {
-        self.get_full_method(disp_id).map(|method| {
-            let isolated_by = crate::isolation::principal_for_reference(method.method, activation);
-            FunctionObject::from_method_isolated(
-                activation.context,
-                method.method,
-                method.scope(),
-                Some(receiver),
-                method.super_class_obj,
-                isolated_by,
-            )
-        })
-    }
-
-    /// Bind an instance method to a receiver, allowing it to be used as a value. See `VTable::make_bound_method`
-    ///
-    /// It is the caller's responsibility to ensure that the `receiver` passed
-    /// to this method is not Value::Null or Value::Undefined.
-    pub fn bind_method(
-        context: &mut UpdateContext<'gc>,
-        receiver: Value<'gc>,
-        method: &ClassBoundMethod<'gc>,
     ) -> FunctionObject<'gc> {
-        FunctionObject::from_method(
-            context,
-            method.method,
-            method.scope(),
-            Some(receiver),
-            method.super_class_obj,
-        )
+        let full_method = self.get_full_method(disp_id).expect("Valid disp id passed");
+
+        // References to builtin methods remember which isolated movie obtained them, so these must
+        // not be mixed up with those of the host or of other movies.
+        let isolated_by = crate::isolation::principal_for_reference(full_method.method, activation);
+
+        let context = &mut *activation.context;
+        let mut bound_methods = full_method.method.bound_methods(context.gc());
+        let entry = bound_methods
+            .entry((ValueKey(receiver), isolated_by))
+            .or_insert_with(|| {
+                FunctionObject::from_method_isolated(
+                    context,
+                    full_method.method,
+                    full_method.scope(),
+                    Some(receiver),
+                    full_method.super_class_obj,
+                    isolated_by,
+                )
+            });
+
+        *entry
     }
 
     pub fn public_properties(self) -> impl Iterator<Item = (AvmString<'gc>, Property)> {
         self.resolved_traits()
             .iter()
-            .filter(|(_, ns, _)| ns.is_public())
+            .filter(|(_, ns, _)| ns.is_public_unnamed())
             .map(|(name, _, prop)| (name, *prop))
     }
 }

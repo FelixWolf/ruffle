@@ -9,13 +9,12 @@ use crate::avm2::{
 use crate::backend::ui::MouseCursor;
 use crate::config::Letterbox;
 use crate::context::{RenderContext, UpdateContext};
-use crate::display_object::container::ChildContainer;
+use crate::display_object::container::{ChildContainer, TDisplayObjectContainer};
 use crate::display_object::interactive::{InteractiveObjectBase, TInteractiveObject};
-use crate::display_object::{BoundsMode, DisplayObjectBase};
+use crate::display_object::{BoundsMode, DisplayObject, DisplayObjectBase, TDisplayObject};
 use crate::events::{ClipEvent, ClipEventResult};
 use crate::focus_tracker::FocusTracker;
 use crate::frame_lifecycle::broadcast_frame_entered;
-use crate::prelude::*;
 use crate::string::{FromWStr, WStr};
 use crate::tag_utils::SwfMovie;
 use crate::vminterface::Instantiator;
@@ -23,16 +22,17 @@ use bitflags::bitflags;
 use gc_arena::barrier::unlock;
 use gc_arena::{Collect, Gc, Lock, Mutation, RefLock};
 use ruffle_common::utils::HasPrefixField;
-use ruffle_macros::istr;
+use ruffle_macros::{Avm2Enum, istr};
 use ruffle_render::backend::ViewportDimensions;
 use ruffle_render::commands::CommandHandler;
+use ruffle_render::matrix::Matrix;
 use ruffle_render::perspective_projection::PerspectiveProjection;
 use ruffle_render::quality::StageQuality;
 use ruffle_render::transform::Transform;
-use std::cell::{Cell, Ref, RefCell, RefMut};
+use std::cell::{Cell, Ref, RefMut};
 use std::fmt::{self, Display, Formatter};
 use std::str::FromStr;
-use std::sync::Arc;
+use swf::{CharacterId, Color, Rectangle, Twips};
 
 /// The Stage is the root of the display object hierarchy. It contains all AVM1
 /// levels as well as AVM2 movies.
@@ -77,7 +77,7 @@ pub struct StageData<'gc> {
     focus_tracker: FocusTracker<'gc>,
 
     /// The swf that registered this stage
-    movie: RefCell<Arc<SwfMovie>>,
+    movie: Lock<SwfMovie<'gc>>,
 
     /// The dimensions of the SWF file.
     movie_size: Cell<(u32, u32)>,
@@ -154,7 +154,7 @@ pub struct StageData<'gc> {
 }
 
 impl<'gc> Stage<'gc> {
-    pub fn empty(gc_context: &Mutation<'gc>, fullscreen: bool, movie: Arc<SwfMovie>) -> Stage<'gc> {
+    pub fn empty(gc_context: &Mutation<'gc>, fullscreen: bool, movie: SwfMovie<'gc>) -> Stage<'gc> {
         let stage = Self(Gc::new(
             gc_context,
             StageData {
@@ -186,7 +186,7 @@ impl<'gc> Stage<'gc> {
                 avm2_object: Lock::new(None),
                 loader_info: Lock::new(None),
                 stage3ds: RefLock::new(vec![]),
-                movie: RefCell::new(movie),
+                movie: Lock::new(movie),
                 viewport_matrix: Cell::new(Matrix::IDENTITY),
                 letterbox_matrix: Cell::new(Matrix::IDENTITY),
                 focus_tracker: FocusTracker::new(gc_context),
@@ -235,12 +235,14 @@ impl<'gc> Stage<'gc> {
         self.0.movie_size.set((width, height));
     }
 
-    pub fn set_movie(self, gc_context: &Mutation<'gc>, movie: Arc<SwfMovie>) {
+    pub fn set_movie(self, gc_context: &Mutation<'gc>, movie: SwfMovie<'gc>) {
         // Stage is the only DO that has a fake movie set and then gets the real movie set.
         // NOTE: Make sure to NOT reset any state here, AVM1 depends on it.
 
         let is_action_script_3 = movie.is_action_script_3();
-        self.0.movie.replace(movie);
+
+        unlock!(Gc::write(gc_context, self.0), StageData, movie).set(movie);
+
         unlock!(Gc::write(gc_context, self.0), StageData, child)
             .borrow_mut()
             .set_is_action_script_3(is_action_script_3);
@@ -285,6 +287,9 @@ impl<'gc> Stage<'gc> {
                 | StageQuality::High16x16Linear
         ));
         context.renderer.set_quality(quality);
+
+        // Flash Player redraws right away when the quality is changed.
+        *context.needs_render = true;
     }
 
     pub fn stage3ds(&self) -> Ref<'_, Vec<Avm2Stage3DObject<'gc>>> {
@@ -330,6 +335,9 @@ impl<'gc> Stage<'gc> {
 
         self.0.scale_mode.set(scale_mode);
         self.build_matrices(context);
+
+        // Flash Player redraws right away when the scale mode is changed.
+        *context.needs_render = true;
     }
 
     /// Get whether movies are prevented from changing the stage scale mode.
@@ -619,6 +627,7 @@ impl<'gc> Stage<'gc> {
             color_transform: Default::default(),
             // TODO: Verify perspective_projection when its rendering is implemented.
             perspective_projection: self.as_displayobject().base().perspective_projection(),
+            tz: 0.0,
         });
 
         // All of our Stage3D instances get rendered *underneath* the main stage.
@@ -891,8 +900,8 @@ impl<'gc> TDisplayObject<'gc> for Stage<'gc> {
         self.0.loader_info.get()
     }
 
-    fn movie(self) -> Arc<SwfMovie> {
-        self.0.movie.borrow().clone()
+    fn movie(self) -> SwfMovie<'gc> {
+        self.0.movie.get()
     }
 }
 
@@ -946,22 +955,26 @@ pub struct ParseEnumError;
 /// The scale mode of a stage.
 /// This controls the behavior when the player viewport size differs from the SWF size.
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Avm2Enum)]
 pub enum StageScaleMode {
     /// The movie will be stretched to fit the container.
+    #[avm2_variant("exactFit")]
     ExactFit,
 
     /// The movie will maintain its aspect ratio, but will be cropped.
+    #[avm2_variant("noBorder")]
     NoBorder,
 
     /// The movie is not scaled to fit the container.
     /// With this scale mode, `Stage.stageWidth` and `stageHeight` will return the dimensions of the container.
     /// SWF content uses this scale mode to resize dynamically and create responsive layouts.
+    #[avm2_variant("noScale")]
     NoScale,
 
     /// The movie will scale to fill the container and maintain its aspect ratio, but will be letterboxed.
     /// This is the default scale mode.
     #[default]
+    #[avm2_variant("showAll")]
     ShowAll,
 }
 
@@ -1023,18 +1036,21 @@ impl StageScaleMode {
 
 /// The scale mode of a stage.
 /// This controls the behavior when the player viewport size differs from the SWF size.
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Avm2Enum)]
 pub enum StageDisplayState {
     /// Sets AIR application or content in Flash Player to expand the stage over the user's entire screen.
     /// Keyboard input is disabled, with the exception of a limited set of non-printing keys.
+    #[avm2_variant("fullScreen")]
     FullScreen,
 
     /// Sets the application to expand the stage over the user's entire screen, with keyboard input allowed.
     /// (Available in AIR and Flash Player, beginning with Flash Player 11.3.)
+    #[avm2_variant("fullScreenInteractive")]
     FullScreenInteractive,
 
     /// Sets the stage back to the standard stage display mode.
     #[default]
+    #[avm2_variant("normal")]
     Normal,
 }
 
@@ -1061,22 +1077,6 @@ impl FromStr for StageDisplayState {
             _ => return Err(ParseEnumError),
         };
         Ok(display_state)
-    }
-}
-
-impl FromWStr for StageDisplayState {
-    type Err = ParseEnumError;
-
-    fn from_wstr(s: &WStr) -> Result<Self, Self::Err> {
-        if s.eq_ignore_case(WStr::from_units(b"fullscreen")) {
-            Ok(StageDisplayState::FullScreen)
-        } else if s.eq_ignore_case(WStr::from_units(b"fullscreeninteractive")) {
-            Ok(StageDisplayState::FullScreenInteractive)
-        } else if s.eq_ignore_case(WStr::from_units(b"normal")) {
-            Ok(StageDisplayState::Normal)
-        } else {
-            Err(ParseEnumError)
-        }
     }
 }
 

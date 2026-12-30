@@ -3,13 +3,17 @@
 use crate::avm_warn;
 use crate::avm1::activation::Activation;
 use crate::avm1::error::Error;
+use crate::avm1::function::ExecutionReason;
+use crate::avm1::parameters::{ParametersExt, UndefinedAs};
 use crate::avm1::property::Attribute;
 use crate::avm1::property_decl::{DeclContext, PropertyOrder, StaticDeclarations, SystemClass};
-use crate::avm1::{Object, Value};
+use crate::avm1::{ArrayBuilder, Object, Value};
 use crate::avm1_stub;
 use crate::display_object::TDisplayObject;
+use crate::string::AvmString;
 use ruffle_common::avm_string::HasStringContext;
 use ruffle_macros::istr;
+use smallvec::SmallVec;
 
 const PROTO_DECLS: StaticDeclarations = declare_static_properties! {
     use fn method;
@@ -22,7 +26,7 @@ const PROTO_DECLS: StaticDeclarations = declare_static_properties! {
     "isPrototypeOf" => method(IS_PROTOTYPE_OF; DONT_ENUM | DONT_DELETE | VERSION_6);
     "isPropertyEnumerable" => method(IS_PROPERTY_ENUMERABLE; DONT_DELETE | DONT_ENUM | VERSION_6);
     use default;
-    "toLocaleString" => method(to_locale_string; DONT_ENUM | DONT_DELETE);
+    "toLocaleString" => method(@As2 to_locale_string; DONT_ENUM | DONT_DELETE);
 };
 
 const OBJECT_DECLS: StaticDeclarations = declare_static_properties! {
@@ -58,6 +62,7 @@ pub mod method {
     pub const IS_PROPERTY_ENUMERABLE: u16 = 7;
     pub const REGISTER_CLASS: u16 = 8;
     pub const CONSTRUCTOR: u16 = 9;
+    pub const BROADCAST_MESSAGE: u16 = 12;
 }
 
 pub fn method<'gc>(
@@ -79,6 +84,7 @@ pub fn method<'gc>(
         IS_PROTOTYPE_OF => is_prototype_of(activation, this, args),
         IS_PROPERTY_ENUMERABLE => is_property_enumerable(activation, this, args),
         REGISTER_CLASS => register_class(activation, this, args),
+        BROADCAST_MESSAGE => broadcast_message(activation, this, args),
         _ => Ok(Value::Undefined),
     }
 }
@@ -120,24 +126,18 @@ pub fn add_property<'gc>(
         let getter = args.get(1).unwrap_or(&Value::Undefined);
         let setter = args.get(2).unwrap_or(&Value::Undefined);
 
-        match getter {
-            Value::Object(get) if !name.is_empty() => {
-                if let Value::Object(set) = setter {
+        match getter.as_object_ignoring_clip() {
+            Some(get) if !name.is_empty() => {
+                if let Some(set) = setter.as_object_ignoring_clip() {
                     this.add_property_with_case(
                         activation,
                         name,
-                        get.to_owned(),
-                        Some(set.to_owned()),
+                        get,
+                        Some(set),
                         Attribute::empty(),
                     );
                 } else if let Value::Null = setter {
-                    this.add_property_with_case(
-                        activation,
-                        name,
-                        get.to_owned(),
-                        None,
-                        Attribute::READ_ONLY,
-                    );
+                    this.add_property_with_case(activation, name, get, None, Attribute::READ_ONLY);
                 } else {
                     return Ok(false.into());
                 }
@@ -223,14 +223,13 @@ pub fn register_class<'gc>(
     _this: Object<'gc>,
     args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
-    let (class_name, constructor) = match args {
-        [class_name, constructor, ..] => (class_name, constructor),
-        _ => return Ok(false.into()),
+    let [class_name, constructor, ..] = args else {
+        return Ok(false.into());
     };
 
-    let constructor = match constructor {
-        Value::Null | Value::Undefined => None,
-        Value::Object(obj) if obj.as_function().is_some() => Some(*obj),
+    let constructor = match (constructor, constructor.as_object_ignoring_clip()) {
+        (Value::Null | Value::Undefined, _) => None,
+        (_, Some(obj)) if obj.as_function().is_some() => Some(obj),
         _ => return Ok(false.into()),
     };
 
@@ -284,6 +283,87 @@ fn unwatch<'gc>(
     let result = this.unwatch(activation, name);
 
     Ok(result.into())
+}
+
+/// Implements `AsBroadcaster.broadcastMessage`
+fn broadcast_message<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    this: Object<'gc>,
+    args: &[Value<'gc>],
+) -> Result<Value<'gc>, Error<'gc>> {
+    let Some(event_name) = args.try_get_string(activation, 0, UndefinedAs::Some)? else {
+        return Ok(Value::Undefined);
+    };
+
+    let call_args = &args[1..];
+    let has_listeners = broadcast_internal(this, call_args, event_name, activation)?;
+    Ok(if has_listeners {
+        true.into()
+    } else {
+        Value::Undefined
+    })
+}
+
+/// Defines an own `_listeners` array on `object`, with the given listeners.
+///
+/// `AsBroadcaster.initialize` is called on the prototypes of some classes, but
+/// their instances still have their own listener array, like in Flash.
+pub fn define_listeners<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    object: Object<'gc>,
+    listeners: impl IntoIterator<Item = Value<'gc>>,
+    attributes: Attribute,
+) {
+    let listeners = ArrayBuilder::new(activation).with(listeners);
+
+    object.define_value(
+        activation.gc(),
+        istr!("_listeners"),
+        listeners.into(),
+        attributes,
+    );
+}
+
+/// Calls `method_name` on every listener in `this._listeners`, returning whether there were any.
+pub fn broadcast_internal<'gc>(
+    this: Object<'gc>,
+    call_args: &[Value<'gc>],
+    method_name: AvmString<'gc>,
+    activation: &mut Activation<'_, 'gc>,
+) -> Result<bool, Error<'gc>> {
+    let Value::Object(listeners) = this.get(istr!("_listeners"), activation)? else {
+        return Ok(false);
+    };
+
+    // Collect the listeners up front, so that every listener present when the broadcast
+    // starts gets called, even if `_listeners` is modified by a listener.
+    let length = listeners.length(activation)?;
+    let listeners: SmallVec<[_; 4]> = (0..length)
+        .map(|i| listeners.get_element(activation, i))
+        .collect();
+
+    let mut has_listeners = false;
+    for listener in listeners {
+        // Primitive listeners are boxed, so they get their prototype's methods.
+        // `null` and `undefined` are skipped, and don't count as listeners.
+        let Some(listener_object) = listener.coerce_to_object(activation)? else {
+            continue;
+        };
+
+        has_listeners = true;
+        if method_name.is_empty() {
+            listener_object.call(method_name, activation, listener, call_args)?;
+        } else {
+            listener_object.call_method(
+                method_name,
+                call_args,
+                activation,
+                ExecutionReason::Special,
+            )?;
+        }
+    }
+
+    Ok(has_listeners)
 }
 
 /// Implements `ASSetPropFlags`.

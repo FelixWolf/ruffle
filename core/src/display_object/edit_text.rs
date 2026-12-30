@@ -2,7 +2,7 @@
 
 use crate::avm1::{
     Activation as Avm1Activation, ActivationIdentifier, Avm1, ExecutionReason,
-    NativeObject as Avm1NativeObject, Object as Avm1Object, Value as Avm1Value,
+    NativeObject as Avm1NativeObject, Object as Avm1Object,
 };
 use crate::avm2::object::{
     ClassObject as Avm2ClassObject, EventObject as Avm2EventObject, StageObject as Avm2StageObject,
@@ -14,7 +14,10 @@ use crate::context::{RenderContext, UpdateContext};
 use crate::display_object::interactive::{
     InteractiveObject, InteractiveObjectBase, TInteractiveObject,
 };
-use crate::display_object::{Avm1TextFieldBinding, BoundsMode, DisplayObjectBase};
+use crate::display_object::{
+    Avm1TextFieldBinding, BoundsMode, DisplayObject, DisplayObjectBase, HitTestOptions,
+    TDisplayObject,
+};
 use crate::events::{
     ClipEvent, ClipEventResult, ImeCursorArea, ImeEvent, ImeNotification, ImePurpose,
     PlayerNotification, TextControlCode,
@@ -26,7 +29,7 @@ use crate::html::{
     FormatSpans, Layout, LayoutBox, LayoutContent, LayoutContext, LayoutLine, LayoutMetrics,
     Position, TextFormat,
 };
-use crate::prelude::*;
+use crate::player::PlayerRuntime;
 use crate::string::{AvmString, SwfStrExt as _, WStr, WString, utils as string_utils};
 use crate::tag_utils::SwfMovie;
 use crate::vminterface::{AvmObject, Instantiator};
@@ -37,27 +40,31 @@ use gc_arena::barrier::unlock;
 use gc_arena::lock::{Lock, RefLock};
 use gc_arena::{Collect, Gc, Mutation};
 use ruffle_common::utils::HasPrefixField;
-use ruffle_macros::istr;
+use ruffle_macros::{Avm2Enum, istr};
 use ruffle_render::commands::Command as RenderCommand;
 use ruffle_render::commands::CommandHandler;
+use ruffle_render::matrix::Matrix;
 use ruffle_render::quality::StageQuality;
 use ruffle_render::transform::Transform;
 use ruffle_wstr::WStrToUtf8;
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::VecDeque;
-use std::sync::Arc;
-use swf::ColorTransform;
+use swf::{CharacterId, Color, ColorTransform, Point, Rectangle, Twips};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::interactive::Avm2MousePick;
 
 /// The kind of autosizing behavior an `EditText` should have, if any
-#[derive(Copy, Clone, Collect, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Collect, Debug, PartialEq, Eq, Avm2Enum)]
 #[collect(no_drop)]
 pub enum AutoSizeMode {
+    #[avm2_variant("none")]
     None,
+    #[avm2_variant("left")]
     Left,
+    #[avm2_variant("center")]
     Center,
+    #[avm2_variant("right")]
     Right,
 }
 
@@ -90,7 +97,7 @@ pub struct EditTextData<'gc> {
     base: InteractiveObjectBase<'gc>,
 
     /// Data shared among all instances of this `EditText`.
-    shared: Gc<'gc, EditTextShared>,
+    shared: Gc<'gc, EditTextShared<'gc>>,
 
     /// The AVM1 object handle
     object: Lock<Option<AvmObject<'gc>>>,
@@ -260,10 +267,10 @@ impl<'gc> EditText<'gc> {
     /// Creates a new `EditText` from an SWF `DefineEditText` tag.
     pub fn from_swf_tag(
         context: &mut UpdateContext<'gc>,
-        swf_movie: Arc<SwfMovie>,
+        swf_movie: SwfMovie<'gc>,
         swf_tag: swf::EditText,
     ) -> Self {
-        let default_format = TextFormat::from_swf_tag(swf_tag.clone(), swf_movie.clone(), context);
+        let default_format = TextFormat::from_swf_tag(swf_tag.clone(), swf_movie, context);
         let encoding = swf_movie.encoding();
         let text = swf_tag.initial_text().unwrap_or_default().decode(encoding);
 
@@ -362,7 +369,7 @@ impl<'gc> EditText<'gc> {
     /// Create a new, dynamic `EditText`.
     pub fn new(
         context: &mut UpdateContext<'gc>,
-        swf_movie: Arc<SwfMovie>,
+        swf_movie: SwfMovie<'gc>,
         x: f64,
         y: f64,
         width: f64,
@@ -397,7 +404,7 @@ impl<'gc> EditText<'gc> {
     /// Create a new, dynamic `EditText` representing an AVM2 TextLine.
     pub fn new_fte(
         context: &mut UpdateContext<'gc>,
-        swf_movie: Arc<SwfMovie>,
+        swf_movie: SwfMovie<'gc>,
         x: f64,
         y: f64,
         width: f64,
@@ -441,7 +448,9 @@ impl<'gc> EditText<'gc> {
     }
 
     pub fn set_text(self, text: &WStr, context: &mut UpdateContext<'gc>) {
-        if self.text() == text {
+        let force_update = self.take_force_next_text_update();
+
+        if self.text() == text && !force_update {
             // Note: this check not only prevents text relayout,
             // but it also has observable effects, because text
             // format is not being reset to the default format.
@@ -467,7 +476,7 @@ impl<'gc> EditText<'gc> {
                 return html;
             }
 
-            self.0.text_spans.borrow().to_html()
+            self.0.text_spans.borrow().to_html(self.swf_version())
         } else {
             // Non-HTML text fields always return plain text.
             self.text()
@@ -475,7 +484,9 @@ impl<'gc> EditText<'gc> {
     }
 
     pub fn set_html_text(self, text: &WStr, context: &mut UpdateContext<'gc>) {
-        if self.html_text() == text {
+        let force_update = self.take_force_next_text_update();
+
+        if self.html_text() == text && !force_update {
             // Note: this check not only prevents text relayout,
             // but it also has observable effects, because not
             // every set of spans is representable as HTML.
@@ -503,6 +514,20 @@ impl<'gc> EditText<'gc> {
 
     pub fn set_new_text_format(self, tf: TextFormat) {
         self.0.text_spans.borrow_mut().set_default_format(tf);
+    }
+
+    /// Makes the next `set_text` or `set_html_text` call update the text,
+    /// even when it doesn't change.
+    ///
+    /// This is used when the default text format changes.
+    pub fn force_next_text_update(self) {
+        self.set_flag(EditTextFlag::FORCE_NEXT_TEXT_UPDATE, true);
+    }
+
+    fn take_force_next_text_update(self) -> bool {
+        let force_update = self.contains_flag(EditTextFlag::FORCE_NEXT_TEXT_UPDATE);
+        self.set_flag(EditTextFlag::FORCE_NEXT_TEXT_UPDATE, false);
+        force_update
     }
 
     pub fn text_format(self, from: usize, to: usize) -> TextFormat {
@@ -771,7 +796,8 @@ impl<'gc> EditText<'gc> {
 
     fn device_font_scale_x(self) -> f32 {
         let m = self.local_to_global_matrix();
-        m.d / m.a
+        // The y scale over the x scale. Unlike d / a, it's defined at a quarter turn.
+        m.determinant() / (m.a * m.a + m.b * m.b)
     }
 
     /// Returns the matrix for transforming from layout
@@ -833,17 +859,6 @@ impl<'gc> EditText<'gc> {
         self.relayout(context);
     }
 
-    /// Construct a base text transform for a particular `EditText` span.
-    ///
-    /// This `text_transform` is separate from and relative to the base
-    /// transform that this `EditText` automatically gets by virtue of being a
-    /// `DisplayObject`.
-    pub fn text_transform(self, color: Color) -> Transform {
-        let mut transform: Transform = Default::default();
-        transform.color_transform.set_mult_color(color);
-        transform
-    }
-
     /// Returns the variable that this text field is bound to.
     pub fn variable(self) -> Option<AvmString<'gc>> {
         self.0.variable.get()
@@ -881,7 +896,7 @@ impl<'gc> EditText<'gc> {
     pub fn relayout(self, context: &mut dyn LayoutContext<'gc>) {
         let autosize = self.0.autosize.get();
         let is_word_wrap = self.0.flags.get().contains(EditTextFlag::WORD_WRAP);
-        let movie = self.0.shared.swf.clone();
+        let movie = self.0.shared.swf;
         let padding = Self::GUTTER * 2;
 
         let mut text_spans = self.0.text_spans.borrow_mut();
@@ -900,15 +915,14 @@ impl<'gc> EditText<'gc> {
             None
         };
 
-        let new_layout = html::lower_from_text_spans(
-            &text_spans,
-            context,
+        let layout_params = html::LayoutParams {
             movie,
-            content_width,
-            !self.0.flags.get().contains(EditTextFlag::READ_ONLY),
+            is_input: !self.0.flags.get().contains(EditTextFlag::READ_ONLY),
             is_word_wrap,
-            self.0.font_type(),
-        );
+            font_type: self.0.font_type(),
+        };
+        let new_layout =
+            html::lower_from_text_spans(&text_spans, context, layout_params, content_width);
         drop(text_spans);
 
         unlock!(Gc::write(context.gc(), self.0), EditTextData, layout).replace(new_layout);
@@ -1065,7 +1079,10 @@ impl<'gc> EditText<'gc> {
     fn visible_selection(self) -> Option<TextSelection> {
         let selection = self.0.selection.get()?;
         if selection.is_caret() {
-            if self.has_focus() && !self.0.flags.get().contains(EditTextFlag::READ_ONLY) {
+            if self.has_focus()
+                && !self.0.flags.get().contains(EditTextFlag::READ_ONLY)
+                && !selection.blinks_now()
+            {
                 Some(selection)
             } else {
                 None
@@ -1133,7 +1150,7 @@ impl<'gc> EditText<'gc> {
         });
     }
 
-    /// Render the black selection background.
+    /// Render the selection background.
     fn render_selection_background(self, context: &mut RenderContext<'_, 'gc>) {
         let Some(selection) = self.visible_selection() else {
             return;
@@ -1186,12 +1203,17 @@ impl<'gc> EditText<'gc> {
         let width = x_end - x_start;
         let height = line_bounds.height() + leading;
 
-        let color = if self.has_focus() {
-            Color::BLACK
-        } else {
-            Color::GRAY
+        // AIR's selection colors differ from Flash Player's.
+        let color = match (context.player_runtime, self.has_focus()) {
+            (PlayerRuntime::FlashPlayer, true) => Color::BLACK,
+            (PlayerRuntime::FlashPlayer, false) => Color::GRAY,
+            (PlayerRuntime::AIR, true) => Color::from_rgb(0xB5D5FF, 255),
+            (PlayerRuntime::AIR, false) => Color::from_rgb(0xD4D4D4, 255),
         };
-        let selection_box = context.transform_stack.transform().matrix
+
+        let transform = context.transform_stack.transform();
+        let color = &transform.color_transform * color;
+        let selection_box = transform.matrix
             * Matrix::create_box(
                 width.to_pixels() as f32,
                 height.to_pixels() as f32,
@@ -1243,19 +1265,19 @@ impl<'gc> EditText<'gc> {
 
         let visible_selection = self.visible_selection();
 
-        let caret = if let LayoutContent::Text { start, end, .. } = &lbox.content() {
-            if let Some(visible_selection) = visible_selection {
-                let text_len = self.0.text_spans.borrow().text().len();
-                if visible_selection.is_caret()
-                    && !self.0.flags.get().contains(EditTextFlag::READ_ONLY)
-                    && visible_selection.start() >= *start
-                    && (visible_selection.end() < *end || *end == text_len)
-                    && !visible_selection.blinks_now()
-                {
-                    Some(visible_selection.start() - start)
-                } else {
-                    None
-                }
+        let caret = if let LayoutContent::Text { start, end, .. } = &lbox.content()
+            && let Some(visible_selection) = visible_selection
+            && visible_selection.is_caret()
+        {
+            let end = if lbox.is_last_in_line() {
+                // Show the caret at the end of the line where a newline or
+                // the very last position are missing a box.
+                *end + 1
+            } else {
+                *end
+            };
+            if visible_selection.start() >= *start && visible_selection.end() < end {
+                Some(visible_selection.start() - start)
             } else {
                 None
             }
@@ -1273,7 +1295,7 @@ impl<'gc> EditText<'gc> {
         // We're cheating a bit and not actually rendering text using the OS/web.
         // Instead, we embed an SWF version of Noto Sans to use as the "device font", and render
         // it the same as any other SWF outline text.
-        if let Some((text, _tf, font, params, color)) =
+        if let Some((text, _tf, font, params)) =
             lbox.as_renderable_text(self.0.text_spans.borrow().displayed_text())
         {
             let metrics = font.metrics();
@@ -1283,17 +1305,20 @@ impl<'gc> EditText<'gc> {
             let mut caret_x = Twips::ZERO;
             font.evaluate(
                 text,
-                self.text_transform(color),
                 params,
                 |pos, transform, glyph, advance, x| {
                     if glyph.renderable(context) {
                         // If it's highlighted, override the color.
                         if matches!(visible_selection, Some(visible_selection) if visible_selection.contains(start + pos)) {
-                            // Set text color to white
+                            let color_transform = match context.player_runtime {
+                                PlayerRuntime::AIR => ColorTransform::multiply_from(Color::BLACK),
+                                PlayerRuntime::FlashPlayer => ColorTransform::IDENTITY,
+                            };
                             context.transform_stack.push(&Transform {
                                 matrix: transform.matrix,
-                                color_transform: ColorTransform::IDENTITY,
+                                color_transform,
                                 perspective_projection: transform.perspective_projection,
+                                tz: transform.tz,
                             });
                         } else {
                             context.transform_stack.push(transform);
@@ -1315,7 +1340,7 @@ impl<'gc> EditText<'gc> {
             );
 
             if caret.is_some() {
-                self.render_caret(context, caret_x, caret_height, color, render_state);
+                self.render_caret(context, caret_x, caret_height, params.color, render_state);
             }
 
             if let LayoutContent::Text {
@@ -1325,7 +1350,7 @@ impl<'gc> EditText<'gc> {
                 // Draw underline
                 let underline_y = ascent + (max_descent / 2);
                 let underline_width = lbox.bounds().width();
-                self.render_underline(context, underline_width, underline_y, color);
+                self.render_underline(context, underline_width, underline_y, params.color);
             }
         }
 
@@ -1354,6 +1379,7 @@ impl<'gc> EditText<'gc> {
             );
         let pixel_snapping = EditTextPixelSnapping::new(context.stage.quality());
         pixel_snapping.apply(&mut caret);
+        caret.ty -= Twips::HALF_PX;
 
         // We have to draw the caret outside of the text mask.
         render_state.draw_caret_command = Some(RenderCommand::DrawLine {
@@ -1567,7 +1593,12 @@ impl<'gc> EditText<'gc> {
     }
 
     /// Returns `true` when scroll has been modified.
-    pub fn set_scroll(self, scroll: f64) -> bool {
+    pub fn set_scroll(
+        self,
+        scroll: f64,
+        programmatic: bool,
+        context: &mut UpdateContext<'gc>,
+    ) -> bool {
         // derived experimentally. Not exact: overflows somewhere above 767100486418432.9
         // Checked in SWF 6, AVM1. Same in AVM2.
         const SCROLL_OVERFLOW_LIMIT: f64 = 767100486418433.0;
@@ -1580,6 +1611,7 @@ impl<'gc> EditText<'gc> {
         if self.0.scroll.replace(clamped) == clamped {
             false
         } else {
+            self.on_scroller(programmatic, context);
             self.invalidate_cached_bitmap();
             true
         }
@@ -1629,24 +1661,19 @@ impl<'gc> EditText<'gc> {
             matrix = matrix.inverse().expect("Invertible layout matrix");
             let local_position = matrix * position;
 
-            if let Some((text, _tf, font, params, color)) =
+            if let Some((text, _tf, font, params)) =
                 layout_box.as_renderable_text(self.0.text_spans.borrow().text())
             {
                 let mut result = 0;
-                font.evaluate(
-                    text,
-                    self.text_transform(color),
-                    params,
-                    |pos, _transform, _glyph, advance, x| {
-                        if local_position.x >= x {
-                            if local_position.x > x + (advance / 2) {
-                                result = string_utils::next_char_boundary(text, pos);
-                            } else {
-                                result = pos;
-                            }
+                font.evaluate(text, params, |pos, _transform, _glyph, advance, x| {
+                    if local_position.x >= x {
+                        if local_position.x > x + (advance / 2) {
+                            result = string_utils::next_char_boundary(text, pos);
+                        } else {
+                            result = pos;
                         }
-                    },
-                );
+                    }
+                });
                 if let LayoutContent::Text { start, .. } = layout_box.content() {
                     return Some(result + start);
                 }
@@ -2101,31 +2128,6 @@ impl<'gc> EditText<'gc> {
         self.on_changed(&mut activation);
     }
 
-    fn initialize_as_broadcaster(self, activation: &mut Avm1Activation<'_, 'gc>) {
-        if let Some(object) = self.object1() {
-            activation
-                .context
-                .avm1
-                .broadcaster_functions(activation.swf_version())
-                .initialize(
-                    &activation.context.strings,
-                    object,
-                    activation.prototypes().array,
-                );
-
-            if let Ok(Avm1Value::Object(listeners)) = object.get(istr!("_listeners"), activation) {
-                let length = listeners.length(activation);
-                if matches!(length, Ok(0)) {
-                    // Add the TextField as its own listener to match Flash's behavior
-                    // This makes it so that the TextField's handlers are called before other listeners'.
-                    listeners.set_element(activation, 0, object.into()).unwrap();
-                } else {
-                    tracing::warn!("_listeners should be empty");
-                }
-            }
-        }
-    }
-
     fn on_changed(self, activation: &mut Avm1Activation<'_, 'gc>) {
         if let Some(object) = self.object1() {
             let _ = object.call_method(
@@ -2145,16 +2147,25 @@ impl<'gc> EditText<'gc> {
         }
     }
 
-    fn on_scroller(self, activation: &mut Avm1Activation<'_, 'gc>) {
-        if let Some(object) = self.object1() {
+    fn on_scroller(self, programmatic: bool, context: &mut UpdateContext<'gc>) {
+        if let Some(object) = self.object1()
+            && !programmatic
+        {
+            let mut activation = Avm1Activation::from_nothing(
+                context,
+                ActivationIdentifier::root("[On Scroller]"),
+                self.into(),
+            );
             let _ = object.call_method(
                 istr!("broadcastMessage"),
                 &[istr!("onScroller").into(), object.into()],
-                activation,
+                &mut activation,
                 ExecutionReason::Special,
             );
+        } else if let Some(object) = self.object2() {
+            let scroll_evt = Avm2EventObject::bare_event(context, "scroll", false, false);
+            Avm2::dispatch_event(context, scroll_evt, object.into());
         }
-        //TODO: Implement this for Avm2
     }
 
     /// Construct the text field's AVM1 representation.
@@ -2163,13 +2174,12 @@ impl<'gc> EditText<'gc> {
             let id = ActivationIdentifier::root("[Construct]");
             let mut activation = Avm1Activation::from_nothing(context, id, self.into());
             let constr = activation.resolve_class([istr!("TextField")]);
-            let proto = constr.and_then(|c| c.prototype(&mut activation));
+            let proto = constr.and_then(|c| c.prototype(&activation));
             let native = Avm1NativeObject::EditText(self);
             let object = Avm1Object::new_with_native(activation.strings(), proto, native);
 
             self.set_object(Some(object.into()), activation.gc());
 
-            // The constructor is called, even though it does nothing by default.
             if let Some(constr) = constr {
                 let _ = constr.construct_on_existing(&mut activation, object, &[]);
             }
@@ -2182,8 +2192,6 @@ impl<'gc> EditText<'gc> {
             }
             // People can bind to properties of TextFields the same as other display objects.
             Avm1TextFieldBinding::bind_variables(activation);
-
-            self.initialize_as_broadcaster(activation);
         });
     }
 
@@ -2475,11 +2483,11 @@ impl<'gc> EditText<'gc> {
     }
 
     fn open_url(self, context: &mut UpdateContext<'gc>, url: &WStr, target: &WStr) {
-        if let Some(address) = url.strip_prefix(WStr::from_units(b"asfunction:")) {
+        if let Some(address) = url.strip_prefix_ignore_case(WStr::from_units(b"asfunction:")) {
             if let Err(e) = self.execute_avm1_asfunction(context, address) {
-                error!("Couldn't execute URL \"{url:?}\": {e:?}");
+                tracing::error!("Couldn't execute URL \"{url:?}\": {e:?}");
             }
-        } else if let Some(address) = url.strip_prefix(WStr::from_units(b"event:")) {
+        } else if let Some(address) = url.strip_prefix_ignore_case(WStr::from_units(b"event:")) {
             if let Some(object) = self.object2() {
                 let mut activation = Avm2Activation::from_nothing(context);
                 let text = AvmString::new(activation.gc(), address);
@@ -2567,8 +2575,8 @@ impl<'gc> TDisplayObject<'gc> for EditText<'gc> {
         self.0.shared.id
     }
 
-    fn movie(self) -> Arc<SwfMovie> {
-        self.0.shared.swf.clone()
+    fn movie(self) -> SwfMovie<'gc> {
+        self.0.shared.swf
     }
 
     /// Construct objects placed on this frame.
@@ -3010,15 +3018,7 @@ impl<'gc> TInteractiveObject<'gc> for EditText<'gc> {
         if let ClipEvent::MouseWheel { delta } = event {
             let scrolled = if self.is_mouse_wheel_enabled() {
                 let new_scroll = self.scroll() as f64 - delta.lines();
-                let scrolled = self.set_scroll(new_scroll);
-
-                let mut activation = Avm1Activation::from_nothing(
-                    context,
-                    ActivationIdentifier::root("[On Scroller]"),
-                    self.into(),
-                );
-                self.on_scroller(&mut activation);
-                scrolled
+                self.set_scroll(new_scroll, false, context)
             } else {
                 false
             };
@@ -3148,6 +3148,9 @@ impl<'gc> TInteractiveObject<'gc> for EditText<'gc> {
         focused: bool,
         _other: Option<InteractiveObject<'gc>>,
     ) {
+        // The selection and caret depend on focus.
+        self.invalidate_cached_bitmap();
+
         if !focused {
             // Commit IME on focus lost.
             self.ensure_ime_committed(context);
@@ -3203,6 +3206,7 @@ bitflags::bitflags! {
         const HAS_BACKGROUND = 1 << 1;
         const CONDENSE_WHITE = 1 << 13;
         const ALWAYS_SHOW_SELECTION = 1 << 14;
+        const FORCE_NEXT_TEXT_UPDATE = 1 << 15;
 
         // The following bits need to match `swf::EditTextFlag`.
         const READ_ONLY = 1 << 3;
@@ -3231,10 +3235,12 @@ bitflags::bitflags! {
 
 /// Data shared between all instances of a text object.
 #[derive(Debug, Clone, Collect)]
-#[collect(require_static)]
-struct EditTextShared {
-    swf: Arc<SwfMovie>,
+#[collect(no_drop)]
+struct EditTextShared<'gc> {
+    swf: SwfMovie<'gc>,
     id: CharacterId,
+
+    #[collect(require_static)]
     initial_text: Option<WString>,
 }
 
@@ -3463,8 +3469,8 @@ impl EditTextRestrict {
             .collect::<VecDeque<char>>();
         let mut tokens: VecDeque<EditTextRestrictToken> = VecDeque::with_capacity(characters.len());
 
-        while !characters.is_empty() {
-            match characters.pop_front().unwrap() {
+        while let Some(c) = characters.pop_front() {
+            match c {
                 // Handle escapes: \\, \-, \^.
                 // In fact, other escapes also work, so that \a is equivalent to a, not to \\a.
                 '\\' => {
@@ -3497,8 +3503,8 @@ impl EditTextRestrict {
         let mut current_intervals: Vec<(char, char)> = vec![];
         let mut last_char: Option<char> = None;
         let mut now_allowing = true;
-        while !tokens.is_empty() {
-            last_char = match tokens.pop_front().unwrap() {
+        while let Some(token) = tokens.pop_front() {
+            last_char = match token {
                 EditTextRestrictToken::Char(c) => {
                     current_intervals.push((c, c));
                     Some(c)

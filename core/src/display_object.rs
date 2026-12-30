@@ -8,7 +8,7 @@ use crate::avm2::{
 };
 use crate::context::{RenderContext, UpdateContext};
 use crate::drawing::Drawing;
-use crate::prelude::*;
+use crate::fixed16_math::Fixed16Ext;
 use crate::string::{AvmString, WString};
 use crate::tag_utils::SwfMovie;
 use crate::types::{Degrees, Percent};
@@ -18,6 +18,7 @@ use gc_arena::barrier::{Write, unlock};
 use gc_arena::lock::Lock;
 use gc_arena::{Collect, Gc, Mutation};
 use ruffle_macros::{enum_trait_object, istr};
+use ruffle_render::matrix::Matrix;
 use ruffle_render::perspective_projection::PerspectiveProjection;
 use ruffle_render::pixel_bender::PixelBenderShaderHandle;
 use ruffle_render::transform::{Transform, TransformStack};
@@ -25,12 +26,12 @@ use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::num::NonZero;
-use std::sync::Arc;
-use swf::{ColorTransform, Fixed8};
+use swf::{CharacterId, Color, ColorTransform, Fixed8, Fixed16, Point, Rectangle, Twips};
 
 mod avm1_button;
 mod avm2_button;
 mod bitmap;
+mod blend_mode;
 mod container;
 mod edit_text;
 mod graphic;
@@ -52,6 +53,7 @@ pub use crate::display_object::container::{
 pub use avm1_button::{Avm1Button, ButtonState, ButtonTracking};
 pub use avm2_button::Avm2Button;
 pub use bitmap::{Bitmap, BitmapClass};
+pub use blend_mode::ExtendedBlendMode;
 #[allow(unused)]
 pub use edit_text::LayoutDebugBoxesFlag;
 pub use edit_text::{AutoSizeMode, EditText, TextSelection};
@@ -59,10 +61,9 @@ pub use graphic::Graphic;
 pub use interactive::{Avm2MousePick, InteractiveObject, TInteractiveObject};
 pub use loader_display::LoaderDisplay;
 pub use morph_shape::MorphShape;
-pub use movie_clip::{MovieClip, MovieClipHandle, MovieClipWeak, Scene};
+pub use movie_clip::{GotoInfo, MovieClip, MovieClipHandle, MovieClipWeak, Scene, StopOrPlay};
 use ruffle_render::backend::{BitmapCacheEntry, RenderBackend};
 use ruffle_render::bitmap::{BitmapInfo, PixelSnapping};
-use ruffle_render::blend::ExtendedBlendMode;
 use ruffle_render::commands::{CommandHandler, CommandList, RenderBlendMode};
 use ruffle_render::filters::Filter;
 pub use stage::{Stage, StageAlign, StageDisplayState, StageScaleMode, WindowMode};
@@ -272,10 +273,12 @@ pub struct DisplayObjectBase<'gc> {
     matrix: Cell<Matrix>,
     color_transform: Cell<ColorTransform>,
     perspective_projection: Cell<Option<PerspectiveProjection>>,
+    tz: Cell<f64>,
 
     // Cached transform properties `_xscale`, `_yscale`, `_rotation`.
     // These are expensive to calculate, so they will be calculated and cached
     // when AS requests one of these properties.
+    // The rotation is kept as it was set, and is only normalized when read.
     rotation: Cell<Degrees>,
     scale_x: Cell<Percent>,
     scale_y: Cell<Percent>,
@@ -348,6 +351,7 @@ impl Default for DisplayObjectBase<'_> {
             matrix: Default::default(),
             color_transform: Default::default(),
             perspective_projection: Default::default(),
+            tz: Cell::new(0.0),
             rotation: Cell::new(Degrees::from_radians(0.0)),
             scale_x: Cell::new(Percent::from_unit(1.0)),
             scale_y: Cell::new(Percent::from_unit(1.0)),
@@ -408,6 +412,7 @@ impl<'gc> DisplayObjectBase<'gc> {
             },
             color_transform: self.color_transform.get(),
             perspective_projection: self.perspective_projection.get(),
+            tz: self.tz.get(),
         }
     }
 
@@ -466,6 +471,17 @@ impl<'gc> DisplayObjectBase<'gc> {
         changed
     }
 
+    fn z(&self) -> f64 {
+        self.tz.get()
+    }
+
+    fn set_z(&self, tz: f64) -> bool {
+        let changed = self.tz.get() != tz;
+        self.set_transformed_by_script(true);
+        self.tz.set(tz);
+        changed
+    }
+
     /// Caches the scale and rotation factors for this display object, if necessary.
     /// Calculating these requires heavy trig ops, so we only do it when `_xscale`, `_yscale` or
     /// `_rotation` is accessed.
@@ -504,42 +520,25 @@ impl<'gc> DisplayObjectBase<'gc> {
 
     fn rotation(&self) -> Degrees {
         self.cache_scale_rotation();
-        self.rotation.get()
+        // Normalize into the range of [-180, 180].
+        let mut degrees = f64::from(self.rotation.get()) % 360.0;
+        if degrees < -180.0 {
+            degrees += 360.0
+        } else if degrees > 180.0 {
+            degrees -= 360.0
+        }
+        degrees.into()
     }
 
     fn set_rotation(&self, degrees: Degrees) -> bool {
         self.set_transformed_by_script(true);
         self.cache_scale_rotation();
+        // Compared unnormalized, so 360 after 0 rebuilds; NaN always does.
         let changed = self.rotation.get() != degrees;
-        self.rotation.set(degrees);
-
-        // FIXME - this isn't quite correct. In Flash player,
-        // trying to set rotation to NaN does nothing if the current
-        // matrix 'b' and 'd' terms are both zero. However, if one
-        // of those terms is non-zero, then the entire matrix gets
-        // modified in a way that depends on its starting values.
-        // I haven't been able to figure out how to reproduce those
-        // values, so for now, we never modify the matrix if the
-        // rotation is NaN. Hopefully, there are no SWFs depending
-        // on the weird behavior when b or d is non-zero.
-        if degrees.into_radians().is_nan() {
-            return changed;
+        if changed {
+            self.rotation.set(degrees);
+            self.update_matrix_from_scale_rotation();
         }
-
-        let skew = self.skew.get();
-        let cos_x = f64::cos(degrees.into_radians());
-        let sin_x = f64::sin(degrees.into_radians());
-        let cos_y = f64::cos(degrees.into_radians() + skew);
-        let sin_y = f64::sin(degrees.into_radians() + skew);
-        let scale_x = self.scale_x.get().unit();
-        let scale_y = self.scale_y.get().unit();
-        let mut matrix = self.matrix.get();
-        matrix.a = (scale_x * cos_x) as f32;
-        matrix.b = (scale_x * sin_x) as f32;
-        matrix.c = (scale_y * -sin_y) as f32;
-        matrix.d = (scale_y * cos_y) as f32;
-        self.matrix.set(matrix);
-
         changed
     }
 
@@ -548,33 +547,14 @@ impl<'gc> DisplayObjectBase<'gc> {
         self.scale_x.get()
     }
 
-    fn set_scale_x(&self, mut value: Percent) -> bool {
-        let changed = self.scale_x.get() != value;
+    fn set_scale_x(&self, value: Percent) -> bool {
         self.set_transformed_by_script(true);
         self.cache_scale_rotation();
-        self.scale_x.set(value);
-
-        // Note - in order to match Flash's behavior, the 'scale_x' field is set to NaN
-        // (which gets reported back to ActionScript), but we treat it as 0 for
-        // the purposes of updating the matrix
-        if value.percent().is_nan() {
-            value = 0.0.into();
+        let changed = self.scale_x.get() != value;
+        if changed {
+            self.scale_x.set(value);
+            self.update_matrix_from_scale_rotation();
         }
-
-        // Similarly, a rotation of `NaN` can be reported to ActionScript, but we
-        // treat it as 0.0 when calculating the matrix
-        let mut rot = self.rotation.get().into_radians();
-        if rot.is_nan() {
-            rot = 0.0;
-        }
-
-        let cos = f64::cos(rot);
-        let sin = f64::sin(rot);
-        let mut matrix = self.matrix.get();
-        matrix.a = (cos * value.unit()) as f32;
-        matrix.b = (sin * value.unit()) as f32;
-        self.matrix.set(matrix);
-
         changed
     }
 
@@ -583,35 +563,37 @@ impl<'gc> DisplayObjectBase<'gc> {
         self.scale_y.get()
     }
 
-    fn set_scale_y(&self, mut value: Percent) -> bool {
-        let changed = self.scale_y.get() != value;
+    fn set_scale_y(&self, value: Percent) -> bool {
         self.set_transformed_by_script(true);
         self.cache_scale_rotation();
-        self.scale_y.set(value);
-
-        // Note - in order to match Flash's behavior, the 'scale_y' field is set to NaN
-        // (which gets reported back to ActionScript), but we treat it as 0 for
-        // the purposes of updating the matrix
-        if value.percent().is_nan() {
-            value = 0.0.into();
+        let changed = self.scale_y.get() != value;
+        if changed {
+            self.scale_y.set(value);
+            self.update_matrix_from_scale_rotation();
         }
-
-        // Similarly, a rotation of `NaN` can be reported to ActionScript, but we
-        // treat it as 0.0 when calculating the matrix
-        let mut rot = self.rotation.get().into_radians();
-        if rot.is_nan() {
-            rot = 0.0;
-        }
-
-        let skew = self.skew.get();
-        let cos = f64::cos(rot + skew);
-        let sin = f64::sin(rot + skew);
-        let mut matrix = self.matrix.get();
-        matrix.c = (-sin * value.unit()) as f32;
-        matrix.d = (cos * value.unit()) as f32;
-        self.matrix.set(matrix);
-
         changed
+    }
+
+    /// Rebuilds a, b, c and d from the cached scale, rotation and skew in 16.16 fixed point,
+    /// as FP's scale and rotation setters do.
+    fn update_matrix_from_scale_rotation(&self) {
+        let rotation = Fixed16::from_f64_or_min(self.rotation.get().into());
+        let skew = Fixed16::from_f64_or_min(self.skew.get().to_degrees());
+        let scale_x = Fixed16::from_f64_or_min(self.scale_x.get().unit());
+        let scale_y = Fixed16::from_f64_or_min(self.scale_y.get().unit());
+
+        let (sin_x, cos_x) = rotation.sin_cos_degrees();
+        // Wraps like FP; visible past +-32768 deg.
+        let (sin_y, cos_y) = rotation.wrapping_add(skew).sin_cos_degrees();
+
+        let mut matrix = self.matrix.get();
+        // Only MIN * -1 can overflow here; it wraps back to MIN.
+        matrix.a = cos_x.rounding_mul(scale_x).to_f32();
+        matrix.b = sin_x.rounding_mul(scale_x).to_f32();
+        // Negate in 16.16 so -32768 stays -32768, as in FP.
+        matrix.c = sin_y.rounding_mul(scale_y).wrapping_neg().to_f32();
+        matrix.d = cos_y.rounding_mul(scale_y).to_f32();
+        self.matrix.set(matrix);
     }
 
     fn name(&self) -> Option<AvmString<'gc>> {
@@ -627,8 +609,14 @@ impl<'gc> DisplayObjectBase<'gc> {
     }
 
     fn set_filters(&self, filters: Box<[Filter]>) -> bool {
+        // The pixels of a map bitmap can change without changing its handle.
+        // TODO: Find out whether the bitmap inputs of a `ShaderFilter` need the same.
+        let has_map_bitmap = filters.iter().any(
+            |filter| matches!(filter, Filter::DisplacementMapFilter(f) if f.map_bitmap.is_some()),
+        );
+
         let mut write = self.cell.borrow_mut();
-        let changed = filters != write.filters;
+        let changed = has_map_bitmap || filters != write.filters;
         write.filters = filters;
         drop(write);
         if changed {
@@ -800,6 +788,14 @@ impl<'gc> DisplayObjectBase<'gc> {
         self.set_flag(DisplayObjectFlags::PLACED_BY_AVM2_SCRIPT, value);
     }
 
+    fn being_removed_by_avm2(&self) -> bool {
+        self.contains_flag(DisplayObjectFlags::BEING_REMOVED_BY_AVM2)
+    }
+
+    fn set_being_removed_by_avm2(&self, value: bool) {
+        self.set_flag(DisplayObjectFlags::BEING_REMOVED_BY_AVM2, value);
+    }
+
     fn manual_frame_construct(&self) -> bool {
         self.contains_flag(DisplayObjectFlags::MANUAL_FRAME_CONSTRUCT)
     }
@@ -960,7 +956,11 @@ pub fn render_base<'gc>(
     }
 
     let blend_mode = this.blend_mode();
-    let original_commands = if blend_mode != ExtendedBlendMode::Normal {
+    // Unknown blend modes are drawn as normal.
+    let original_commands = if !matches!(
+        blend_mode,
+        ExtendedBlendMode::Normal | ExtendedBlendMode::Unknown(_)
+    ) {
         Some(std::mem::take(&mut context.commands))
     } else {
         None
@@ -1070,6 +1070,7 @@ pub fn render_base<'gc>(
                     ..cache_info.base_transform.matrix
                 },
                 perspective_projection: cache_info.base_transform.perspective_projection,
+                tz: Default::default(),
             });
             let mut offscreen_context = RenderContext {
                 renderer: context.renderer,
@@ -1082,6 +1083,7 @@ pub fn render_base<'gc>(
                 is_offscreen: true,
                 use_bitmap_cache: true,
                 stage: context.stage,
+                player_runtime: context.player_runtime,
             };
             this.render_self(&mut offscreen_context);
             offscreen_context.cache_draws.push(BitmapCacheEntry {
@@ -1108,6 +1110,7 @@ pub fn render_base<'gc>(
                         },
                         color_transform: cache_info.base_transform.color_transform,
                         perspective_projection: cache_info.base_transform.perspective_projection,
+                        tz: cache_info.base_transform.tz,
                     },
                     true,
                     PixelSnapping::Always, // cacheAsBitmap forces pixel snapping
@@ -1195,6 +1198,7 @@ pub fn apply_standard_mask_and_scroll<'gc, F>(
             matrix: Matrix::translate(-rect.x_min, -rect.y_min),
             color_transform: Default::default(),
             perspective_projection: None,
+            tz: 0.0,
         });
     }
 
@@ -1360,9 +1364,14 @@ pub trait TDisplayObject<'gc>:
     }
 
     /// The world bounding box of this object including children, relative to the stage.
+    ///
+    /// For an object with a scroll rect, this is the area of the stage the
+    /// scroll rect is visible in.
     #[no_dynamic]
     fn world_bounds(self, mode: BoundsMode) -> Rectangle<Twips> {
-        self.bounds_with_transform(&self.local_to_global_matrix(), mode)
+        // `bounds_with_transform` returns the scroll rect's size starting at
+        // the origin, so we must not apply the scroll rect's own translation.
+        self.bounds_with_transform(&self.local_to_global_matrix_without_own_scroll_rect(), mode)
     }
 
     /// The world bounding box of this object, as reported by `Transform.pixelBounds`.
@@ -1485,7 +1494,8 @@ pub trait TDisplayObject<'gc>:
         }
     }
 
-    /// Should only be used to implement 'Transform.concatenatedMatrix'
+    /// Returns the matrix for transforming from this object's local space to global stage space,
+    /// without applying the translation of this object's own scroll rect.
     #[no_dynamic]
     fn local_to_global_matrix_without_own_scroll_rect(self) -> Matrix {
         let mut node = self.parent();
@@ -1532,6 +1542,19 @@ pub trait TDisplayObject<'gc>:
     #[no_dynamic]
     fn global_to_local(self, global: Point<Twips>) -> Option<Point<Twips>> {
         self.global_to_local_matrix().map(|matrix| matrix * global)
+    }
+
+    /// Whether `global` falls inside this object's `scrollRect` viewport.
+    ///
+    /// No `scrollRect` means the object does not clip, so this returns `true`.
+    /// A singular transform (`global_to_local` is `None`) is treated as outside.
+    #[no_dynamic]
+    fn global_in_scroll_rect(self, global: Point<Twips>) -> bool {
+        let Some(scroll_rect) = self.scroll_rect() else {
+            return true;
+        };
+        self.global_to_local(global)
+            .is_some_and(|local| scroll_rect.contains(local))
     }
 
     /// Converts the mouse position on the stage to a local position on this display object.
@@ -1599,6 +1622,25 @@ pub trait TDisplayObject<'gc>:
         }
     }
 
+    /// The `z` position in local space.
+    /// Returned by the `z` ActionScript properties.
+    fn z(self) -> f64 {
+        self.base().z()
+    }
+
+    /// Sets the `z` position of this display object in local space.
+    /// Set by the `z` ActionScript properties.
+    /// This invalidates any ancestors cacheAsBitmap automatically.
+    fn set_z(self, z: f64) {
+        if self.base().set_z(z)
+            && let Some(parent) = self.parent()
+        {
+            // Self-transform changes are automatically handled,
+            // we only want to inform ancestors to avoid unnecessary invalidations for tx/ty
+            parent.invalidate_cached_bitmap();
+        }
+    }
+
     /// The rotation in degrees this display object in local space.
     /// Returned by the `_rotation`/`rotation` ActionScript properties.
     #[no_dynamic]
@@ -1612,8 +1654,8 @@ pub trait TDisplayObject<'gc>:
     /// Set by the `_rotation`/`rotation` ActionScript properties.
     /// This invalidates any ancestors cacheAsBitmap automatically.
     #[no_dynamic]
-    fn set_rotation(self, radians: Degrees) {
-        if self.base().set_rotation(radians) {
+    fn set_rotation(self, degrees: Degrees) {
+        if self.base().set_rotation(degrees) {
             self.set_scale_rotation_cached();
             if let Some(parent) = self.parent() {
                 // Self-transform changes are automatically handled,
@@ -2252,6 +2294,18 @@ pub trait TDisplayObject<'gc>:
         self.base().set_placed_by_avm2_script(value)
     }
 
+    /// Whether this display object is being removed by `removeChild`,
+    /// `removeChildAt` or `removeChildren`.
+    #[no_dynamic]
+    fn being_removed_by_avm2(self) -> bool {
+        self.base().being_removed_by_avm2()
+    }
+
+    #[no_dynamic]
+    fn set_being_removed_by_avm2(self, value: bool) {
+        self.base().set_being_removed_by_avm2(value)
+    }
+
     #[no_dynamic]
     fn manual_frame_construct(&self) -> bool {
         self.base().manual_frame_construct()
@@ -2406,7 +2460,7 @@ pub trait TDisplayObject<'gc>:
                         &mut activation,
                         Some(self),
                         err,
-                        &format!("Error setting AVM2 child named \"{}\"", name),
+                        &format!("Error setting AVM2 child named \"{name}\""),
                     );
                 }
             }
@@ -2442,44 +2496,6 @@ pub trait TDisplayObject<'gc>:
 
     fn render_with_options(self, context: &mut RenderContext<'_, 'gc>, options: RenderOptions) {
         render_base(self.into(), context, options)
-    }
-
-    #[cfg(not(feature = "avm_debug"))]
-    #[no_dynamic]
-    fn display_render_tree(self, _depth: usize) {}
-
-    #[cfg(feature = "avm_debug")]
-    #[no_dynamic]
-    fn display_render_tree(self, depth: usize) {
-        let mut self_str = &*format!("{self:?}");
-        if let Some(end_char) = self_str.find(|c: char| !c.is_ascii_alphanumeric()) {
-            self_str = &self_str[..end_char];
-        }
-
-        let bounds = self.world_bounds(BoundsMode::Engine);
-
-        let mut classname = "".to_string();
-        if let Some(o) = self.object2() {
-            classname = format!("{:?}", o.base().class_name());
-        }
-
-        println!(
-            "{} rel({},{}) abs({},{}) {} {} {} id={} depth={}",
-            " ".repeat(depth),
-            self.x(),
-            self.y(),
-            bounds.x_min.to_pixels(),
-            bounds.y_min.to_pixels(),
-            classname,
-            self.name().map(|s| s.to_string()).unwrap_or_default(),
-            self_str,
-            self.id(),
-            depth
-        );
-
-        if let Some(ctr) = self.as_container() {
-            ctr.recurse_render_tree(depth + 1);
-        }
     }
 
     fn avm1_unload(self, context: &mut UpdateContext<'gc>) {
@@ -2647,7 +2663,7 @@ pub trait TDisplayObject<'gc>:
     }
 
     /// Return the SWF that defines this display object.
-    fn movie(self) -> Arc<SwfMovie>;
+    fn movie(self) -> SwfMovie<'gc>;
 
     fn loader_info(self) -> Option<LoaderInfoObject<'gc>> {
         None
@@ -3017,6 +3033,12 @@ bitflags! {
         /// (they need to be instantiated "manually" by
         /// `Sprite.constructChildren`).
         const MANUAL_FRAME_CONSTRUCT  = 1 << 16;
+
+        /// Whether this object is being removed by `removeChild`,
+        /// `removeChildAt` or `removeChildren`, which dispatch its removal
+        /// events before removing it. Removing it again with these methods in
+        /// the meantime throws an error.
+        const BEING_REMOVED_BY_AVM2   = 1 << 17;
     }
 }
 
@@ -3150,7 +3172,7 @@ impl SoundTransform {
     /// This matches the behavior of AVM1 `Sound.getPan()`
     pub fn pan(&self) -> i32 {
         // It's not clear why Flash has the weird `abs` behavior, but this
-        // matches the values that Flash returns (see `sound` regression test).
+        // matches the values that Flash returns (see `sound` conformance test).
         if self.left_to_left != Self::MAX_VOLUME {
             Self::MAX_VOLUME - self.left_to_left.abs()
         } else {
@@ -3224,6 +3246,12 @@ impl Default for SoundTransform {
         }
     }
 }
+
+/// A depth for a Flash display object in AVM1.
+/// This is different than defined in `swf`; during execution, clips
+/// created from SWF tags have their depth biased to negative numbers,
+/// and clips can be dynamically switched by AS to depths in the range of 32-bits.
+pub type Depth = i32;
 
 /// A version of `DisplayObject` that holds weak pointers.
 /// Currently, this is only used by orphan handling, so we only

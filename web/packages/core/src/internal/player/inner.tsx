@@ -1,4 +1,4 @@
-import type { RuffleHandle, ZipWriter } from "../../../dist/ruffle_web";
+import type { RuffleHandle, ZipWriter } from "../../../dist/ruffle_web.js";
 import {
     AutoPlay,
     BackgroundExecutionMode,
@@ -10,25 +10,26 @@ import {
     UnmuteOverlay,
     URLLoadOptions,
     WindowMode,
-} from "../../public/config";
-import { MovieMetadata, ReadyState } from "../../public/player";
-import { ruffleShadowTemplate } from "../ui/shadow-template";
-import { text, textAsParagraphs } from "../i18n";
-import { swfFileName } from "../../swf-utils";
-import { isExtension } from "../../current-script";
-import { buildInfo } from "../../build-info";
-import { RUFFLE_ORIGIN } from "../constants";
+    BfcacheBehavior,
+} from "../../public/config/index.js";
+import { MovieMetadata, ReadyState } from "../../public/player/index.js";
+import { ruffleShadowTemplate } from "../ui/shadow-template.js";
+import { localizeElements, text, textAsParagraphs } from "../i18n.js";
+import { swfFileName } from "../../swf-utils.js";
+import { isExtension } from "../../current-script.js";
+import { buildInfo } from "../../build-info.js";
+import { RUFFLE_ORIGIN } from "../constants.js";
 import {
     InvalidOptionsError,
     InvalidSwfError,
     LoadBeginError,
     LoadRuffleWasmError,
     LoadSwfError,
-} from "../errors";
-import { showPanicScreen } from "../ui/panic";
-import { createRuffleBuilder } from "../../load-ruffle";
-import { lookupElement } from "../register-element";
-import { configureBuilder } from "../builder";
+} from "../errors.js";
+import { showPanicScreen } from "../ui/panic.js";
+import { createRuffleBuilder } from "../../load-ruffle.js";
+import { lookupElement } from "../register-element.js";
+import { configureBuilder } from "../builder.js";
 
 const DIMENSION_REGEX = /^\s*(\d+(\.\d+)?(%)?)/;
 
@@ -56,19 +57,6 @@ declare global {
     }
     interface AudioSession {
         type?: string;
-    }
-    // See https://github.com/microsoft/TypeScript-DOM-lib-generator/issues/1615
-    type OrientationLockType =
-        | "any"
-        | "landscape"
-        | "landscape-primary"
-        | "landscape-secondary"
-        | "natural"
-        | "portrait"
-        | "portrait-primary"
-        | "portrait-secondary";
-    interface ScreenOrientation extends EventTarget {
-        lock(orientation: OrientationLockType): Promise<void>;
     }
 }
 
@@ -282,17 +270,6 @@ export class InnerPlayer {
         ) as HTMLElement;
         if (backupSaves) {
             backupSaves.addEventListener("click", this.backupSaves.bind(this));
-            backupSaves.innerText = text("save-backup-all");
-        }
-
-        const unmuteSvg = this.unmuteOverlay.querySelector(
-            "#unmute-overlay-svg",
-        ) as SVGElement;
-        if (unmuteSvg) {
-            const unmuteText = unmuteSvg.querySelector(
-                "#unmute-text",
-            ) as SVGTextElement;
-            unmuteText.textContent = text("click-to-unmute");
         }
 
         this.contextMenuOverlay = this.shadow.getElementById(
@@ -306,7 +283,8 @@ export class InnerPlayer {
         this.contextMenuElement.addEventListener("contextmenu", preserveMenu);
         this.contextMenuElement.addEventListener("click", preserveMenu);
 
-        this.contextMenuElement.dir = detectBrowserDirection();
+        this.localize();
+        window.addEventListener("languagechange", () => this.localize());
 
         document.documentElement.addEventListener(
             "pointerdown",
@@ -468,6 +446,17 @@ export class InnerPlayer {
             this.instance?.set_volume(this.volumeSettings.get_volume());
             setVolumeIcon();
         });
+    }
+
+    /**
+     * Updates the parts of the UI which depend on the user's preferred
+     * languages.
+     *
+     * This is called again whenever the preferred languages change.
+     */
+    private localize(): void {
+        localizeElements(this.shadow);
+        this.contextMenuElement.dir = detectBrowserDirection();
     }
 
     /**
@@ -2228,8 +2217,15 @@ export class InnerPlayer {
      * Inform the user that the browser restored the file from the back/forward cache.
      */
     protected displayRestoredFromBfcacheMessage(): void {
-        // Do not display the message if another one is already shown.
-        if (this.container.querySelector("#message-overlay") !== null) {
+        // Do not display the message if another one is already shown or website opted out.
+        if (
+            this.container.querySelector("#message-overlay") !== null ||
+            this.loadedConfig?.bfcacheBehavior === BfcacheBehavior.Restore
+        ) {
+            return;
+        }
+        if (this.loadedConfig?.bfcacheBehavior === BfcacheBehavior.Reload) {
+            this.reload();
             return;
         }
         const message = textAsParagraphs("message-restored-from-bfcache");
@@ -2624,9 +2620,15 @@ function parseAllowScriptAccess(
  * @returns 'ltr' or 'rtl' depending on the detected direction
  */
 function detectBrowserDirection(): string {
-    const browserLocale = new Intl.Locale(navigator.language);
+    let browserLocale;
+    try {
+        browserLocale = new Intl.Locale(navigator.language);
+    } catch {
+        // The language can be invalid, e.g. empty, depending on browser settings.
+        return "ltr";
+    }
 
-    let textInfo = null;
+    let textInfo;
     if (
         "getTextInfo" in browserLocale &&
         typeof browserLocale.getTextInfo === "function"

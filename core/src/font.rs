@@ -1,3 +1,4 @@
+mod atlas;
 mod font_descriptor;
 mod font_face;
 mod font_like;
@@ -6,22 +7,23 @@ mod font_set;
 mod glyph;
 mod text_render_settings;
 
+pub use atlas::{FontAtlas, FontAtlasGlyph, FontAtlases};
 pub use font_descriptor::FontDescriptor;
 pub use font_face::{FontFace, FontFileData};
 pub use font_like::{EvalParameters, FontLike, GlyphResolution};
 pub use font_renderer::FontRenderer;
+pub use font_renderer::FontRendererGlyphSource;
 pub use font_set::FontSet;
 pub use glyph::Glyph;
 pub use text_render_settings::TextRenderSettings;
 
 use crate::font::glyph::GlyphRef;
-use crate::prelude::*;
 use crate::string::WStr;
 use gc_arena::{Collect, Gc, Mutation};
+use ruffle_macros::Avm2Enum;
 use ruffle_render::backend::RenderBackend;
-
-use std::cell::{Ref, RefCell};
 use std::hash::{Hash, Hasher};
+use swf::Twips;
 
 pub use swf::TextGridFit;
 
@@ -132,15 +134,7 @@ pub(crate) enum GlyphSource {
         face: FontFace,
         metrics: FontMetrics,
     },
-    ExternalRenderer {
-        /// Maps Unicode code points to glyphs rendered by the renderer.
-        glyph_cache: RefCell<fnv::FnvHashMap<u16, Option<Glyph>>>,
-
-        /// Maps Unicode pairs to kerning provided by the renderer.
-        kerning_cache: RefCell<fnv::FnvHashMap<(u16, u16), Twips>>,
-
-        font_renderer: Box<dyn FontRenderer>,
-    },
+    ExternalRenderer(FontRendererGlyphSource),
     Empty,
 }
 
@@ -149,7 +143,7 @@ impl GlyphSource {
         match self {
             GlyphSource::Memory { glyphs, .. } => glyphs.get(index).map(GlyphRef::Direct),
             GlyphSource::FontFace { .. } => None, // Unsupported.
-            GlyphSource::ExternalRenderer { .. } => None, // Unsupported.
+            GlyphSource::ExternalRenderer(_) => None, // Unsupported.
             GlyphSource::Empty => None,
         }
     }
@@ -170,25 +164,8 @@ impl GlyphSource {
                 }
             }
             GlyphSource::FontFace { face, .. } => face.get_glyph(code_point).map(GlyphRef::Direct),
-            GlyphSource::ExternalRenderer {
-                glyph_cache,
-                font_renderer,
-                ..
-            } => {
-                let character = code_point;
-                let code_point = code_point as u16;
-
-                glyph_cache
-                    .borrow_mut()
-                    .entry(code_point)
-                    .or_insert_with(|| font_renderer.render_glyph(character));
-
-                let glyph = Ref::filter_map(glyph_cache.borrow(), |v| {
-                    v.get(&code_point).unwrap_or(&None).as_ref()
-                })
-                .ok();
-
-                glyph.map(GlyphRef::Ref)
+            GlyphSource::ExternalRenderer(glyph_source) => {
+                glyph_source.get_by_code_point(code_point)
             }
             GlyphSource::Empty => None,
         }
@@ -198,7 +175,9 @@ impl GlyphSource {
         match self {
             GlyphSource::Memory { kerning_pairs, .. } => !kerning_pairs.is_empty(),
             GlyphSource::FontFace { face, .. } => face.has_kerning_info(),
-            GlyphSource::ExternalRenderer { font_renderer, .. } => font_renderer.has_kerning_info(),
+            GlyphSource::ExternalRenderer(glyph_source) => {
+                glyph_source.font_renderer().has_kerning_info()
+            }
             GlyphSource::Empty => false,
         }
     }
@@ -215,18 +194,8 @@ impl GlyphSource {
                     .unwrap_or_default()
             }
             GlyphSource::FontFace { face, .. } => face.get_kerning_offset(left, right),
-            GlyphSource::ExternalRenderer {
-                kerning_cache,
-                font_renderer,
-                ..
-            } => {
-                let (Ok(left_cp), Ok(right_cp)) = (left.try_into(), right.try_into()) else {
-                    return Twips::ZERO;
-                };
-                *kerning_cache
-                    .borrow_mut()
-                    .entry((left_cp, right_cp))
-                    .or_insert_with(|| font_renderer.calculate_kerning(left, right))
+            GlyphSource::ExternalRenderer(glyph_source) => {
+                glyph_source.get_kerning_offset(left, right)
             }
             GlyphSource::Empty => Twips::ZERO,
         }
@@ -236,17 +205,38 @@ impl GlyphSource {
         match self {
             GlyphSource::Memory { metrics, .. } => *metrics,
             GlyphSource::FontFace { metrics, .. } => *metrics,
-            GlyphSource::ExternalRenderer { font_renderer, .. } => font_renderer.get_font_metrics(),
+            GlyphSource::ExternalRenderer(glyph_source) => {
+                glyph_source.font_renderer().get_font_metrics()
+            }
             GlyphSource::Empty => FontMetrics::ZERO,
+        }
+    }
+
+    pub fn scale(&self) -> f32 {
+        match self {
+            GlyphSource::ExternalRenderer(glyph_source) => glyph_source.font_renderer().scale(),
+            GlyphSource::Memory { metrics, .. } | GlyphSource::FontFace { metrics, .. } => {
+                metrics.scale
+            }
+            GlyphSource::Empty => 1.0,
+        }
+    }
+
+    pub fn sweep_caches(&self) {
+        if let GlyphSource::ExternalRenderer(glyph_source) = self {
+            glyph_source.sweep_caches(false);
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Collect, Hash)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Collect, Hash, Avm2Enum)]
 #[collect(require_static)]
 pub enum FontType {
+    #[avm2_variant("embedded")]
     Embedded,
+    #[avm2_variant("embeddedCFF")]
     EmbeddedCFF,
+    #[avm2_variant("device")]
     Device,
 }
 
@@ -321,8 +311,6 @@ pub struct Font<'gc>(Gc<'gc, FontData>);
 struct FontData {
     glyphs: GlyphSource,
 
-    scale: f32,
-
     /// The identity of the font.
     #[collect(require_static)]
     descriptor: FontDescriptor,
@@ -334,6 +322,10 @@ struct FontData {
     /// Fonts without a layout are used only to describe a font,
     /// not to provide glyphs.
     has_layout: bool,
+
+    /// Whether this font was defined by `DefineFont`, which has no style
+    /// flags. Its bold and italic flags come from `DefineFontInfo` instead.
+    is_define_font_1: bool,
 }
 
 impl<'gc> Font<'gc> {
@@ -350,25 +342,72 @@ impl<'gc> Font<'gc> {
         Ok(Font(Gc::new(
             gc_context,
             FontData {
-                scale: metrics.scale,
                 glyphs: GlyphSource::FontFace { metrics, face },
                 descriptor,
                 font_type,
                 has_layout: true,
+                is_define_font_1: false,
             },
         )))
     }
 
-    pub fn from_swf_tag(
+    pub fn from_font1_tag(
         gc_context: &Mutation<'gc>,
         renderer: &mut dyn RenderBackend,
-        tag: swf::Font,
+        tag: swf::Font1,
+    ) -> Font<'gc> {
+        let glyphs: Vec<_> = tag
+            .glyphs
+            .into_iter()
+            .map(|shape_records| {
+                let glyph = Glyph::from_swf(
+                    '\0',
+                    swf::Glyph {
+                        shape_records,
+                        code: 0,
+                        advance: 0,
+                        bounds: None,
+                    },
+                );
+                glyph.glyph_render_data(renderer);
+                glyph
+            })
+            .collect();
+
+        Font(Gc::new(
+            gc_context,
+            FontData {
+                glyphs: if glyphs.is_empty() {
+                    GlyphSource::Empty
+                } else {
+                    GlyphSource::Memory {
+                        glyphs,
+                        code_point_to_glyph: fnv::FnvHashMap::default(),
+                        kerning_pairs: fnv::FnvHashMap::default(),
+                        metrics: FontMetrics {
+                            scale: 1024.0, // Use same scale as DefineFont2
+                            ..FontMetrics::ZERO
+                        },
+                    }
+                },
+                descriptor: FontDescriptor::from_parts("", false, false),
+                font_type: FontType::Embedded,
+                has_layout: false,
+                is_define_font_1: true,
+            },
+        ))
+    }
+
+    pub fn from_font2_tag(
+        gc_context: &Mutation<'gc>,
+        renderer: &mut dyn RenderBackend,
+        tag: swf::Font2,
         encoding: &'static swf::Encoding,
         font_type: FontType,
     ) -> Font<'gc> {
         let mut code_point_to_glyph = fnv::FnvHashMap::default();
 
-        let descriptor = FontDescriptor::from_swf_tag(&tag, encoding);
+        let descriptor = FontDescriptor::from_font2_tag(&tag, encoding);
         let (ascent, descent, leading) = if let Some(layout) = &tag.layout {
             (layout.ascent as i32, layout.descent as i32, layout.leading)
         } else {
@@ -407,7 +446,7 @@ impl<'gc> Font<'gc> {
             fnv::FnvHashMap::default()
         };
 
-        // DefineFont3 stores coordinates at 20x the scale of DefineFont1/2.
+        // DefineFont3 stores coordinates at 20x the scale of DefineFont2.
         // (SWF19 p.164)
         let scale = if tag.version >= 3 { 20480.0 } else { 1024.0 };
         Font(Gc::new(
@@ -428,10 +467,10 @@ impl<'gc> Font<'gc> {
                         },
                     }
                 },
-                scale,
                 descriptor,
                 font_type,
                 has_layout: tag.layout.is_some(),
+                is_define_font_1: false,
             },
         ))
     }
@@ -457,9 +496,7 @@ impl<'gc> Font<'gc> {
         } else {
             Ok(Self::empty_font(
                 gc_context,
-                &name,
-                tag.is_bold,
-                tag.is_italic,
+                descriptor,
                 FontType::EmbeddedCFF,
             ))
         }
@@ -470,40 +507,31 @@ impl<'gc> Font<'gc> {
         descriptor: FontDescriptor,
         font_renderer: Box<dyn FontRenderer>,
     ) -> Self {
-        let scale = font_renderer.scale();
         Font(Gc::new(
             gc_context,
             FontData {
-                glyphs: GlyphSource::ExternalRenderer {
-                    glyph_cache: RefCell::new(fnv::FnvHashMap::default()),
-                    kerning_cache: RefCell::new(fnv::FnvHashMap::default()),
-                    font_renderer,
-                },
-                scale,
+                glyphs: GlyphSource::ExternalRenderer(FontRendererGlyphSource::new(font_renderer)),
                 descriptor,
                 font_type: FontType::Device,
                 has_layout: true,
+                is_define_font_1: false,
             },
         ))
     }
 
     pub fn empty_font(
         gc_context: &Mutation<'gc>,
-        name: &str,
-        is_bold: bool,
-        is_italic: bool,
+        descriptor: FontDescriptor,
         font_type: FontType,
     ) -> Font<'gc> {
-        let descriptor = FontDescriptor::from_parts(name, is_bold, is_italic);
-
         Font(Gc::new(
             gc_context,
             FontData {
                 glyphs: GlyphSource::Empty,
-                scale: 1.0,
                 descriptor,
                 font_type,
                 has_layout: true,
+                is_define_font_1: false,
             },
         ))
     }
@@ -554,6 +582,14 @@ impl<'gc> Font<'gc> {
     pub fn has_layout(self) -> bool {
         self.0.has_layout
     }
+
+    pub fn is_define_font_1(self) -> bool {
+        self.0.is_define_font_1
+    }
+
+    pub fn sweep_caches(&self) {
+        self.0.glyphs.sweep_caches();
+    }
 }
 
 impl<'gc> FontLike<'gc> for Font<'gc> {
@@ -575,7 +611,7 @@ impl<'gc> FontLike<'gc> for Font<'gc> {
     }
 
     fn scale(&self) -> f32 {
-        self.0.scale
+        self.0.glyphs.scale()
     }
 
     fn font_type(&self) -> FontType {

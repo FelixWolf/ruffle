@@ -2,6 +2,8 @@ use crate::RUFFLE_VERSION;
 use crate::preferences::storage::StorageBackend;
 use anyhow::{Error, anyhow};
 use clap::{Parser, ValueEnum};
+#[cfg(feature = "shell-completions")]
+use clap_complete::Shell;
 use ruffle_core::backend::navigator::SocketMode;
 use ruffle_core::config::Letterbox;
 use ruffle_core::events::{GamepadButton, KeyCode};
@@ -37,8 +39,14 @@ fn get_default_cache_directory() -> std::path::PathBuf {
     name = "Ruffle",
     author,
     version = RUFFLE_VERSION,
+    subcommand_negates_reqs = true
 )]
 pub struct Opt {
+    /// Generate shell completions for the specified shell
+    #[cfg(feature = "shell-completions")]
+    #[arg(long = "completions", value_enum)]
+    pub completions: Option<Shell>,
+
     /// Path or URL of a Flash movie (SWF) to play.
     #[clap(name = "FILE", value_parser(parse_movie_file_or_url))]
     pub movie_url: Option<Url>,
@@ -238,11 +246,16 @@ pub struct Opt {
     )]
     pub gamepad_button: Vec<(GamepadButton, KeyCode)>,
 
-    /// Disable AVM2 optimizer.
-    /// Note that some early opcode conversions
-    /// (like inlining constant pool entries) can't be disabled.
+    /// Disable AVM2 early binding optimizations.
+    ///
+    /// This will cause most AS3 code to run much slower, but may expose some
+    /// information to help in debugging.
     #[clap(long)]
-    pub no_avm2_optimizer: bool,
+    pub disable_avm2_early_binding: bool,
+
+    /// Disable AVM2 dead store elimination optimizations.
+    #[clap(long)]
+    pub disable_avm2_dse: bool,
 }
 
 fn parse_movie_file_or_url(path: &str) -> Result<Url, Error> {
@@ -302,7 +315,7 @@ impl Opt {
             if let (Some(key), Some(value)) = (split.next(), split.next()) {
                 (key.to_owned(), value.to_owned())
             } else {
-                (parameter.clone(), "".to_string())
+                (parameter.clone(), String::new())
             }
         })
     }

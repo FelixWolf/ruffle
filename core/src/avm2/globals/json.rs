@@ -2,14 +2,12 @@
 
 use crate::avm2::Error;
 use crate::avm2::activation::Activation;
-use crate::avm2::array::ArrayStorage;
 use crate::avm2::error::{make_error_1129, make_error_1131, make_error_1132};
 use crate::avm2::function::FunctionArgs;
 use crate::avm2::globals::array::ArrayIter;
 use crate::avm2::object::{ArrayObject, FunctionObject, Object, ScriptObject, TObject};
 use crate::avm2::parameters::ParametersExt;
 use crate::avm2::value::Value;
-use crate::ecma_conversions::f64_to_wrapping_i32;
 use crate::string::{AvmString, Units};
 use ruffle_macros::istr;
 use serde::Serialize;
@@ -27,12 +25,8 @@ fn deserialize_json_inner<'gc>(
         JsonValue::String(s) => AvmString::new_utf8(activation.gc(), s).into(),
         JsonValue::Bool(b) => b.into(),
         JsonValue::Number(number) => {
-            let number = number.as_f64().unwrap();
-            if number.fract() == 0.0 {
-                f64_to_wrapping_i32(number).into()
-            } else {
-                number.into()
-            }
+            let value: Value<'gc> = number.as_f64().unwrap().into();
+            value.normalize()
         }
         JsonValue::Object(js_obj) => {
             let obj = ScriptObject::new_object(activation.context);
@@ -57,7 +51,7 @@ fn deserialize_json_inner<'gc>(
             obj.into()
         }
         JsonValue::Array(js_arr) => {
-            let storage = js_arr
+            let vec = js_arr
                 .iter()
                 .enumerate()
                 .map(|(key, val)| {
@@ -71,9 +65,9 @@ fn deserialize_json_inner<'gc>(
                         }
                     }
                 })
-                .collect::<Result<ArrayStorage<'gc>, Error<'gc>>>()?;
+                .collect::<Result<Vec<Value<'gc>>, Error<'gc>>>()?;
 
-            let array = ArrayObject::from_storage(activation.context, storage);
+            let array = ArrayObject::from_slice(activation.context, &vec);
             array.into()
         }
     })
@@ -162,7 +156,7 @@ impl<'gc> AvmSerializer<'gc> {
         activation: &mut Activation<'_, 'gc>,
         obj: Object<'gc>,
     ) -> Result<JsonValue, Error<'gc>> {
-        fn skip_value<'gc>(value: Value<'gc>) -> bool {
+        fn skip_value(value: Value) -> bool {
             match value {
                 Value::Undefined => true,
                 Value::Object(obj) => obj.as_function_object().is_some(),
@@ -282,8 +276,8 @@ impl<'gc> AvmSerializer<'gc> {
     }
 }
 
-/// Implements `JSON.parse`.
-pub fn parse<'gc>(
+/// Implements `JSON.parseCore`.
+pub fn parse_core<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Value<'gc>,
     args: FunctionArgs<'_, 'gc>,
@@ -294,9 +288,7 @@ pub fn parse<'gc>(
 
     let reviver = args.try_get_function(1);
 
-    let parsed = if let Ok(parsed) = serde_json::from_str(&input.to_utf8_lossy()) {
-        parsed
-    } else {
+    let Ok(parsed) = serde_json::from_str(&input.to_utf8_lossy()) else {
         return Err(make_error_1132(activation));
     };
 

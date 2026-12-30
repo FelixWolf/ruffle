@@ -2,15 +2,14 @@ use crate::avm2::activation::Activation;
 use crate::avm2::api_version::ApiVersion;
 use crate::avm2::class::{BuiltinType, Class};
 use crate::avm2::domain::Domain;
-use crate::avm2::object::{ClassObject, ScriptObject};
+use crate::avm2::object::{ClassObject, ScriptObject, WorkerObject};
 use crate::avm2::scope::{Scope, ScopeChain};
 use crate::avm2::script::TranslationUnit;
 use crate::avm2::{Avm2, Error, Multiname, Namespace, QName};
 use crate::context::UpdateContext;
 use crate::string::WStr;
-use crate::tag_utils::{self, ControlFlow, SwfMovie, SwfSlice, SwfStream};
+use crate::tag_utils::{self, ControlFlow, SwfMovie, SwfMovieData, SwfSlice, SwfStream};
 use gc_arena::Collect;
-use std::sync::Arc;
 use swf::TagCode;
 
 mod __ruffle__;
@@ -18,6 +17,7 @@ mod array;
 mod avmplus;
 mod boolean;
 mod class;
+mod concurrent;
 mod date;
 mod error;
 pub mod flash;
@@ -229,6 +229,9 @@ pub struct SystemClassDefs<'gc> {
     pub urlrequestheader: Class<'gc>,
     pub contentelement: Class<'gc>,
     pub contextmenuitem: Class<'gc>,
+    pub jpegencoder_options: Class<'gc>,
+    pub jpegxrencoder_options: Class<'gc>,
+    pub pngencoder_options: Class<'gc>,
 }
 
 impl<'gc> SystemClasses<'gc> {
@@ -408,6 +411,9 @@ impl<'gc> SystemClassDefs<'gc> {
             urlrequestheader: object,
             contentelement: object,
             contextmenuitem: object,
+            jpegencoder_options: object,
+            jpegxrencoder_options: object,
+            pngencoder_options: object,
         }
     }
 }
@@ -689,6 +695,7 @@ pub fn init_native_system_classes(activation: &mut Activation<'_, '_>) {
             ("flash.display", "AVM1Movie", avm1movie),
             ("flash.display", "Bitmap", bitmap),
             ("flash.display", "BitmapData", bitmapdata),
+            ("flash.display", "DisplayObject", display_object),
             ("flash.display", "Scene", scene),
             ("flash.display", "FrameLabel", framelabel),
             ("flash.display", "Graphics", graphics),
@@ -810,6 +817,13 @@ pub fn init_native_system_classes(activation: &mut Activation<'_, '_>) {
             ("flash.display", "GraphicsSolidFill", graphicssolidfill),
             ("flash.display", "GraphicsShaderFill", graphicsshaderfill),
             ("flash.display", "GraphicsStroke", graphicsstroke),
+            ("flash.display", "JPEGEncoderOptions", jpegencoder_options),
+            (
+                "flash.display",
+                "JPEGXREncoderOptions",
+                jpegxrencoder_options
+            ),
+            ("flash.display", "PNGEncoderOptions", pngencoder_options),
             ("flash.display", "Sprite", sprite),
             ("flash.display3D.textures", "CubeTexture", cubetexture),
             (
@@ -833,12 +847,11 @@ pub fn load_playerglobal<'gc>(context: &mut UpdateContext<'gc>, domain: Domain<'
     context.avm2.native_custom_constructor_table = native::NATIVE_CUSTOM_CONSTRUCTOR_TABLE;
     context.avm2.native_fast_call_list = native::NATIVE_FAST_CALL_LIST;
 
-    let movie = Arc::new(
-        SwfMovie::from_data(PLAYERGLOBAL, "file:///".into(), None, None)
-            .expect("playerglobal_avm2.swf should be valid"),
-    );
+    let movie_data = SwfMovieData::from_data(PLAYERGLOBAL, "file:///".into(), None, None)
+        .expect("playerglobal_avm2.swf should be valid");
+    let movie = SwfMovie::new(context.gc(), movie_data);
 
-    let slice = SwfSlice::from(movie.clone());
+    let slice = SwfSlice::from(movie);
 
     let mut reader = slice.read_from(0);
 
@@ -847,7 +860,7 @@ pub fn load_playerglobal<'gc>(context: &mut UpdateContext<'gc>, domain: Domain<'
             let do_abc = reader
                 .read_do_abc_2()
                 .expect("playerglobal_avm2.swf should be valid");
-            Avm2::load_builtin_abc(context, do_abc.data, domain, movie.clone());
+            Avm2::load_builtin_abc(context, do_abc.data, domain, movie);
         } else if tag_code != TagCode::End {
             panic!("playerglobal should only contain `DoAbc2` tag - found tag {tag_code:?}")
         }
@@ -862,4 +875,8 @@ pub fn load_playerglobal<'gc>(context: &mut UpdateContext<'gc>, domain: Domain<'
         .avm2
         .stage_domain()
         .init_default_domain_memory(context);
+
+    // The primordial worker exists for the player's entire lifetime.
+    let primordial = WorkerObject::new_primordial(context);
+    context.avm2.current_worker = Some(primordial);
 }

@@ -79,7 +79,7 @@ pub fn q_name_constructor<'gc>(
             return Ok(new_qname.into());
         }
 
-        let local = if qname_arg == Value::Undefined {
+        let local = if matches!(qname_arg, Value::Undefined) {
             istr!("")
         } else {
             qname_arg.coerce_to_string(activation)?
@@ -132,7 +132,7 @@ pub fn get_uri<'gc>(
     if let Some(this) = this.as_qname_object() {
         return Ok(this
             .uri(activation.strings())
-            .map_or_else(|| Value::Null, Value::from));
+            .map_or(Value::Null, Value::from));
     }
 
     Ok(Value::Undefined)

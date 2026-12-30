@@ -1,12 +1,14 @@
 use std::collections::HashMap;
 
 use crate::test::Font;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeZone, Utc};
 use ruffle_core::backend::ui::{
     DialogResultFuture, FileDialogResult, FileDialogSelection, FileFilter, FontDefinition,
     FullscreenError, LanguageIdentifier, MouseCursor, MultiDialogResultFuture,
     MultiFileDialogResult, US_ENGLISH, UiBackend,
 };
+#[cfg(feature = "freetype")]
+use ruffle_core::font::FontAtlases;
 use ruffle_core::font::{FontFileData, FontQuery};
 use serde::Deserialize;
 use url::Url;
@@ -42,11 +44,13 @@ impl TestFileSelection {
 
 impl FileDialogSelection for TestFileSelection {
     fn creation_time(&self) -> Option<DateTime<Utc>> {
-        None
+        let date = Utc.with_ymd_and_hms(2000, 10, 20, 1, 2, 3).unwrap();
+        Some(date)
     }
 
     fn modification_time(&self) -> Option<DateTime<Utc>> {
-        None
+        let date = Utc.with_ymd_and_hms(2000, 10, 25, 4, 5, 6).unwrap();
+        Some(date)
     }
 
     fn file_name(&self) -> String {
@@ -82,6 +86,8 @@ pub struct TestUiBackend {
     fonts: HashMap<FontQuery, Font>,
     font_sorts: HashMap<FontQuery, Vec<FontQuery>>,
     device_font_renderer: FontRendererKind,
+    #[cfg(feature = "freetype")]
+    font_atlases: FontAtlases,
     clipboard: String,
 }
 
@@ -95,7 +101,9 @@ impl TestUiBackend {
             fonts,
             font_sorts,
             device_font_renderer,
-            clipboard: "".to_string(),
+            #[cfg(feature = "freetype")]
+            font_atlases: FontAtlases::new(),
+            clipboard: String::new(),
         }
     }
 }
@@ -153,9 +161,10 @@ impl UiBackend for TestUiBackend {
             }
             #[cfg(feature = "freetype")]
             FontRendererKind::Freetype => {
-                let font_renderer = freetype_renderer(font).unwrap_or_else(|e| {
-                    panic!("Couldn't create FreeType renderer for {}: {e}", font.family)
-                });
+                let font_renderer =
+                    freetype_renderer(font, &self.font_atlases).unwrap_or_else(|e| {
+                        panic!("Couldn't create FreeType renderer for {}: {e}", font.family)
+                    });
                 register(FontDefinition::ExternalRenderer {
                     name: font.family.to_owned(),
                     is_bold: font.bold,
@@ -246,10 +255,11 @@ impl UiBackend for TestUiBackend {
 #[cfg(feature = "freetype")]
 fn freetype_renderer(
     font: &Font,
+    atlases: &FontAtlases,
 ) -> anyhow::Result<ruffle_frontend_utils::backends::ui::FreetypeFontRenderer> {
     use std::io::Write;
 
     let mut file = tempfile::NamedTempFile::new()?;
     file.write_all(&font.bytes)?;
-    Ok(ruffle_frontend_utils::backends::ui::FreetypeFontRenderer::new(file.path(), 0)?)
+    Ok(ruffle_frontend_utils::backends::ui::FreetypeFontRenderer::new(file.path(), 0, atlases)?)
 }

@@ -42,7 +42,6 @@ use crate::display_object::{DisplayObject, TDisplayObject};
 use crate::tag_utils::SwfMovie;
 use indexmap::IndexMap;
 use ruffle_macros::istr;
-use std::sync::Arc;
 use url::Url;
 
 /// Whether the root movie is trusted by the web page, and has to be protected from its children.
@@ -98,7 +97,7 @@ pub fn principal_for_call<'gc>(
     method: Method<'gc>,
     callee: Option<FunctionObject<'gc>>,
     caller: &Avm2Activation<'_, 'gc>,
-) -> Option<Arc<SwfMovie>> {
+) -> Option<SwfMovie<'gc>> {
     let unit = method.translation_unit();
     if unit.is_isolated() {
         return Some(unit.movie());
@@ -109,7 +108,7 @@ pub fn principal_for_call<'gc>(
         .and_then(|c| c.isolated_by())
         .or_else(|| caller.isolated_by());
     if inherited.is_some() && unit.is_builtin() {
-        inherited.cloned()
+        inherited
     } else {
         None
     }
@@ -119,12 +118,12 @@ pub fn principal_for_call<'gc>(
 pub fn principal_for_reference<'gc>(
     method: Method<'gc>,
     activation: &Avm2Activation<'_, 'gc>,
-) -> Option<Arc<SwfMovie>> {
+) -> Option<SwfMovie<'gc>> {
     let isolated_by = activation.isolated_by()?;
     method
         .translation_unit()
         .is_builtin()
-        .then(|| isolated_by.clone())
+        .then_some(isolated_by)
 }
 
 /// Refuses calls of built-in methods on the stage by isolated movies.
@@ -219,17 +218,6 @@ pub fn is_visible(object: Avm2Object<'_>) -> bool {
         return display_object.as_stage().is_some() || is_display_object_visible(display_object);
     }
     true
-}
-
-/// Whether this object certainly belongs to an isolated movie (as opposed to being shared).
-pub fn is_owned_by_isolated(object: Avm2Object<'_>) -> bool {
-    match class_owner(object.instance_class()) {
-        Owner::Host => false,
-        Owner::Isolated => true,
-        Owner::Builtin => object
-            .as_display_object()
-            .is_some_and(|d| d.as_stage().is_none() && is_display_object_visible(d)),
-    }
 }
 
 fn is_display_object_visible(display_object: DisplayObject<'_>) -> bool {

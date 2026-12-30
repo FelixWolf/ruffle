@@ -7,7 +7,7 @@ use crate::avm1::parameters::{ParametersExt, UndefinedAs};
 use crate::avm1::property_decl::{DeclContext, PropertyOrder, StaticDeclarations, SystemClass};
 use crate::avm1::{Attribute, NativeObject, Object, Value};
 use crate::ecma_conversions::f64_to_wrapping_i32;
-use crate::string::{AvmString, StringContext};
+use crate::string::AvmString;
 use bitflags::bitflags;
 use gc_arena::Mutation;
 use ruffle_macros::istr;
@@ -130,7 +130,9 @@ pub struct ArrayBuilder<'gc> {
     mc: &'gc Mutation<'gc>,
     length_prop: AvmString<'gc>,
     proto_prop: AvmString<'gc>,
-    proto: Object<'gc>,
+    constructor_prop: AvmString<'gc>,
+    proto: Option<Value<'gc>>,
+    constructor: Option<Object<'gc>>,
 }
 
 impl<'gc> ArrayBuilder<'gc> {
@@ -138,32 +140,49 @@ impl<'gc> ArrayBuilder<'gc> {
         Self::new(activation).with([])
     }
 
-    pub fn new(activation: &Activation<'_, 'gc>) -> Self {
-        let proto = activation.prototypes().array;
-        Self::new_with_proto(&activation.context.strings, proto)
+    /// Creates an empty native array with the given length, without invoking
+    /// the script-visible Array constructor or any inherited length accessor.
+    pub fn empty_with_len(activation: &Activation<'_, 'gc>, length: i32) -> Object<'gc> {
+        Self::new(activation).with_length([], Some(length))
     }
 
-    pub fn new_with_proto(context: &StringContext<'gc>, proto: Object<'gc>) -> Self {
+    pub fn new(activation: &Activation<'_, 'gc>) -> Self {
+        let mut constructor = activation.resolve_class([istr!(activation, "Array")]);
+        let proto = constructor.and_then(|c| c.prototype(activation));
+
+        // Flash Player 9-17 doesn't set `constructor` when global `Array` has no `prototype`.
+        // Flash Player 24+ does (versions in between are untested).
+        if proto.is_none() && activation.context.player_version <= 17 {
+            constructor = None;
+        }
+
         Self {
-            mc: context.gc(),
-            length_prop: istr!(context, "length"),
-            proto_prop: istr!(context, "__proto__"),
+            mc: activation.gc(),
+            length_prop: istr!(activation, "length"),
+            proto_prop: istr!(activation, "__proto__"),
+            constructor_prop: istr!(activation, "constructor"),
             proto,
+            constructor,
         }
     }
 
-    fn init_with(self, this: Object<'gc>, elements: impl IntoIterator<Item = Value<'gc>>) {
-        let mut length: i32 = 0;
+    fn init_with_length(
+        self,
+        this: Object<'gc>,
+        elements: impl IntoIterator<Item = Value<'gc>>,
+        length: Option<i32>,
+    ) {
+        let mut element_count: i32 = 0;
         for value in elements.into_iter() {
-            let length_str = AvmString::new_utf8(self.mc, length.to_string());
-            this.define_value(self.mc, length_str, value, Attribute::empty());
-            length += 1;
+            let index = AvmString::new_utf8(self.mc, element_count.to_string());
+            this.define_value(self.mc, index, value, Attribute::empty());
+            element_count += 1;
         }
 
         this.define_value(
             self.mc,
             self.length_prop,
-            length.into(),
+            length.unwrap_or(element_count).into(),
             Attribute::DONT_ENUM | Attribute::DONT_DELETE,
         );
 
@@ -171,15 +190,33 @@ impl<'gc> ArrayBuilder<'gc> {
     }
 
     pub fn with(self, elements: impl IntoIterator<Item = Value<'gc>>) -> Object<'gc> {
-        let obj = Object::new_without_proto(self.mc);
-        obj.define_value(
-            self.mc,
-            self.proto_prop,
-            self.proto.into(),
-            Attribute::DONT_ENUM | Attribute::DONT_DELETE,
-        );
+        self.with_length(elements, None)
+    }
 
-        self.init_with(obj, elements);
+    fn with_length(
+        self,
+        elements: impl IntoIterator<Item = Value<'gc>>,
+        length: Option<i32>,
+    ) -> Object<'gc> {
+        let obj = Object::new_without_proto(self.mc);
+        if let Some(proto) = self.proto {
+            obj.define_value(
+                self.mc,
+                self.proto_prop,
+                proto,
+                Attribute::DONT_ENUM | Attribute::DONT_DELETE,
+            );
+        }
+        if let Some(constructor) = self.constructor {
+            obj.define_value(
+                self.mc,
+                self.constructor_prop,
+                constructor.into(),
+                Attribute::DONT_ENUM | Attribute::DONT_DELETE,
+            );
+        }
+
+        self.init_with_length(obj, elements, length);
         obj
     }
 }
@@ -192,10 +229,10 @@ fn constructor<'gc>(
 ) -> Result<Value<'gc>, Error<'gc>> {
     let builder = ArrayBuilder::new(activation);
     if let [Value::Number(length)] = *args {
-        builder.init_with(this, []);
+        builder.init_with_length(this, [], None);
         this.set_length(activation, length.clamp_to_i32())?;
     } else {
-        builder.init_with(this, args.iter().cloned());
+        builder.init_with_length(this, args.iter().cloned(), None);
     }
 
     Ok(this.into())
@@ -254,7 +291,7 @@ pub fn unshift<'gc>(
         this.set_element(activation, i as i32, arg)?;
     }
 
-    if let NativeObject::Array(_) = this.native() {
+    if this.is_native_array() {
         this.set_length(activation, new_length)?;
     }
 
@@ -279,7 +316,7 @@ pub fn shift<'gc>(
         this.set_element(activation, i - 1, element)?;
     }
 
-    if let NativeObject::Array(_) = this.native() {
+    if this.is_native_array() {
         this.set_length(activation, length - 1)?;
     }
 
@@ -300,7 +337,7 @@ pub fn pop<'gc>(
 
     this.delete_element(activation, length - 1);
 
-    if let NativeObject::Array(_) = this.native() {
+    if this.is_native_array() {
         this.set_length(activation, length - 1)?;
     }
 
@@ -463,7 +500,7 @@ pub fn concat<'gc>(
         .chain(args)
         .enumerate()
         .try_for_each(|(index, value)| -> Result<(), Error<'gc>> {
-            if let Value::Object(object) = value {
+            if let Some(object) = value.as_object_ignoring_clip() {
                 match (object.native(), index) {
                     // When Array.prototype.concat is called directly with the first argument being an object,
                     // such as in the avm1/from_shumway/array test, the this value (i.e. index 0 in the iterator) will be NativeObject::None instead of NativeObject::Array
@@ -506,21 +543,23 @@ fn sort<'gc>(
     // 1) a.sort(options: Number = 0): Sort with the given options.
     // 2) a.sort(compare_fn: Object, options: Number = 0): Sort using the given compare function and options.
 
-    let (compare_fn, options) = match args {
-        [Value::Object(f), Value::Number(n), ..] => (
+    let compare_fn = args.get(0).and_then(|v| v.as_object_ignoring_clip());
+
+    let (compare_fn, options) = match (compare_fn, args) {
+        (Some(f), [_, Value::Number(n), ..]) => (
             Some(f),
             SortOptions::from_bits_truncate(f64_to_wrapping_i32(*n)),
         ),
-        [Value::Object(f), ..] => (Some(f), SortOptions::empty()),
-        [Value::Number(_), Value::Number(n), ..] | [Value::Number(n), ..] => (
+        (Some(f), _) => (Some(f), SortOptions::empty()),
+        (None, [Value::Number(_), Value::Number(n), ..] | [Value::Number(n), ..]) => (
             None,
             SortOptions::from_bits_truncate(f64_to_wrapping_i32(*n)),
         ),
-        [_, ..] => return Ok(Value::Undefined),
-        [] => (None, SortOptions::empty()),
+        (None, [_, ..]) => return Ok(Value::Undefined),
+        (None, []) => (None, SortOptions::empty()),
     };
 
-    let compare_fn = if let Some(compare_fn) = compare_fn {
+    let compare_fn = if let Some(compare_fn) = &compare_fn {
         sort_compare_custom(compare_fn)
     } else {
         Box::new(sort_compare)
@@ -537,9 +576,11 @@ fn sort_on<'gc>(
     // 1) a.sortOn(field_name: String, options: Number = 0): Sort by a field and with the given options.
     // 2) a.sortOn(field_names: Array, options: Array): Sort by fields in order of precedence and with the given options respectively.
 
-    let fields = match args.get(0) {
-        Some(Value::Object(field_names_array)) => {
-            if !matches!(field_names_array.native(), NativeObject::Array(_)) {
+    let field_names_array = args.get(0).and_then(|v| v.as_object_ignoring_clip());
+
+    let fields = match (field_names_array, args.get(0)) {
+        (Some(field_names_array), _) => {
+            if !field_names_array.is_native_array() {
                 // Non-Array fields.
                 // Fallback to standard sort.
                 return sort_internal(
@@ -569,9 +610,11 @@ fn sort_on<'gc>(
                 .collect();
             let mut fields = fields?;
 
-            match args.get(1) {
-                Some(Value::Object(options_array))
-                    if matches!(options_array.native(), NativeObject::Array(_))
+            let options_array = args.get(1).and_then(|v| v.as_object_ignoring_clip());
+
+            match (options_array, args.get(1)) {
+                (Some(options_array), _)
+                    if options_array.is_native_array()
                         && options_array.length(activation)? == length =>
                 {
                     // Array of options.
@@ -583,7 +626,7 @@ fn sort_on<'gc>(
                         );
                     }
                 }
-                Some(options) if options.is_primitive() => {
+                (_, Some(options)) if options.is_primitive() => {
                     // Single options.
                     let options =
                         SortOptions::from_bits_truncate(options.coerce_to_i32(activation)?);
@@ -596,7 +639,7 @@ fn sort_on<'gc>(
 
             fields
         }
-        Some(field_name) => {
+        (None, Some(field_name)) => {
             // Single field.
             let field_name = field_name.coerce_to_string(activation)?;
 
@@ -607,7 +650,7 @@ fn sort_on<'gc>(
 
             vec![(field_name, options)]
         }
-        None => return Ok(Value::Undefined),
+        (None, None) => return Ok(Value::Undefined),
     };
 
     let (_, main_options) = fields[0];

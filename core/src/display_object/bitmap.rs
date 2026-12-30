@@ -1,6 +1,7 @@
 //! Bitmap display object
 
 use crate::avm1::Object as Avm1Object;
+use crate::avm2::object::LoaderInfoObject;
 use crate::avm2::{
     Activation as Avm2Activation, Avm2, BitmapDataObject as Avm2BitmapDataObject,
     ClassObject as Avm2ClassObject, FunctionArgs as Avm2FunctionArgs,
@@ -8,8 +9,9 @@ use crate::avm2::{
 };
 use crate::bitmap::bitmap_data::BitmapData;
 use crate::context::{RenderContext, UpdateContext};
-use crate::display_object::{BoundsMode, DisplayObjectBase, DisplayObjectPtr, DisplayObjectWeak};
-use crate::prelude::*;
+use crate::display_object::{
+    BoundsMode, DisplayObjectBase, DisplayObjectPtr, DisplayObjectWeak, TDisplayObject,
+};
 use crate::tag_utils::SwfMovie;
 use crate::vminterface::Instantiator;
 use core::fmt;
@@ -19,7 +21,7 @@ use gc_arena::{Collect, Gc, GcWeak, Mutation};
 use ruffle_common::utils::HasPrefixField;
 use ruffle_render::bitmap::{BitmapFormat, PixelSnapping};
 use std::cell::Cell;
-use std::sync::Arc;
+use swf::{CharacterId, Rectangle, Twips};
 
 #[derive(Clone, Debug, Collect, Copy)]
 #[collect(no_drop)]
@@ -101,13 +103,16 @@ impl fmt::Debug for Bitmap<'_> {
 #[repr(C, align(8))]
 pub struct BitmapGraphicData<'gc> {
     base: DisplayObjectBase<'gc>,
-    movie: Arc<SwfMovie>,
+    movie: SwfMovie<'gc>,
 
     /// The AVM2 side of this object.
     ///
     /// AVM1 code cannot directly reference `Bitmap`s, so this does not support
     /// storing an AVM1 object.
     avm2_object: Lock<Option<Avm2StageObject<'gc>>>,
+
+    /// LoaderInfo for a bitmap loaded as an independent image.
+    loader_info: Lock<Option<LoaderInfoObject<'gc>>>,
 
     /// The class associated with this Bitmap.
     avm2_bitmap_class: Lock<BitmapClass<'gc>>,
@@ -143,7 +148,7 @@ impl<'gc> Bitmap<'gc> {
         id: CharacterId,
         bitmap_data: BitmapData<'gc>,
         smoothing: bool,
-        movie: &Arc<SwfMovie>,
+        movie: SwfMovie<'gc>,
     ) -> Self {
         // NOTE: We do *not* solicit a handle from the `bitmap_data` at this
         // time due to mutable borrowing issues.
@@ -162,8 +167,9 @@ impl<'gc> Bitmap<'gc> {
                 smoothing: Cell::new(smoothing),
                 pixel_snapping: Cell::new(PixelSnapping::Auto),
                 avm2_object: Lock::new(None),
+                loader_info: Lock::new(None),
                 avm2_bitmap_class: Lock::new(BitmapClass::NoSubclass),
-                movie: movie.clone(),
+                movie,
             },
         ));
 
@@ -177,7 +183,7 @@ impl<'gc> Bitmap<'gc> {
         mc: &Mutation<'gc>,
         id: CharacterId,
         bitmap: ruffle_render::bitmap::Bitmap,
-        movie: Arc<SwfMovie>,
+        movie: SwfMovie<'gc>,
     ) -> Self {
         let width = bitmap.width();
         let height = bitmap.height();
@@ -195,7 +201,11 @@ impl<'gc> Bitmap<'gc> {
         let bitmap_data = BitmapData::new_with_pixels(mc, width, height, transparency, pixels);
 
         let smoothing = true;
-        Self::new_with_bitmap_data(mc, id, bitmap_data, smoothing, &movie)
+        Self::new_with_bitmap_data(mc, id, bitmap_data, smoothing, movie)
+    }
+
+    pub fn set_loader_info(self, mc: &Mutation<'gc>, loader_info: LoaderInfoObject<'gc>) {
+        unlock!(Gc::write(mc, self.0), BitmapGraphicData, loader_info).set(Some(loader_info));
     }
 
     pub fn instantiate(self, mc: &Mutation<'gc>) -> Self {
@@ -418,7 +428,11 @@ impl<'gc> TDisplayObject<'gc> for Bitmap<'gc> {
         self.set_avm2_object(context.gc(), Some(to));
     }
 
-    fn movie(self) -> Arc<SwfMovie> {
-        self.0.movie.clone()
+    fn loader_info(self) -> Option<LoaderInfoObject<'gc>> {
+        self.0.loader_info.get()
+    }
+
+    fn movie(self) -> SwfMovie<'gc> {
+        self.0.movie
     }
 }

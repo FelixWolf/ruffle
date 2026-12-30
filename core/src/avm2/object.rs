@@ -11,6 +11,7 @@ use crate::avm2::domain::Domain;
 use crate::avm2::error::{self, make_error_2012};
 use crate::avm2::events::{DispatchList, Event};
 use crate::avm2::function::FunctionArgs;
+use crate::avm2::index::ArrayIndex;
 use crate::avm2::property::Property;
 use crate::avm2::regexp::RegExp;
 use crate::avm2::value::{Hint, Value};
@@ -31,6 +32,7 @@ mod array_object;
 mod bitmapdata_object;
 mod bytearray_object;
 mod class_object;
+mod collator_object;
 mod content_element_object;
 mod context3d_object;
 mod date_object;
@@ -72,6 +74,7 @@ mod tab_stop_object;
 mod text_block_object;
 mod textformat_object;
 mod texture_object;
+mod timer_object;
 mod vector_object;
 mod vertex_buffer_3d_object;
 mod worker_domain_object;
@@ -87,6 +90,9 @@ pub use crate::avm2::object::bytearray_object::{
     ByteArrayObject, ByteArrayObjectWeak, byte_array_allocator,
 };
 pub use crate::avm2::object::class_object::{ClassObject, ClassObjectWeak};
+pub use crate::avm2::object::collator_object::{
+    CollatorObject, CollatorObjectWeak, CollatorOptions, LastOperationStatus, collator_allocator,
+};
 pub use crate::avm2::object::content_element_object::{
     ContentElementObject, ContentElementObjectWeak, ElementData, content_element_allocator,
 };
@@ -179,6 +185,7 @@ pub use crate::avm2::object::textformat_object::{
     TextFormatObject, TextFormatObjectWeak, textformat_allocator,
 };
 pub use crate::avm2::object::texture_object::{TextureObject, TextureObjectWeak};
+pub use crate::avm2::object::timer_object::{TimerObject, TimerObjectWeak, timer_allocator};
 pub use crate::avm2::object::vector_object::{VectorObject, VectorObjectWeak, vector_allocator};
 pub use crate::avm2::object::vertex_buffer_3d_object::{
     VertexBuffer3DObject, VertexBuffer3DObjectWeak,
@@ -251,6 +258,8 @@ use crate::font::Font;
         MessageChannelObject(MessageChannelObject<'gc>),
         SecurityDomainObject(SecurityDomainObject<'gc>),
         Matrix3DObject(Matrix3DObject<'gc>),
+        CollatorObject(CollatorObject<'gc>),
+        TimerObject(TimerObject<'gc>),
     }
 )]
 pub trait TObject<'gc>: 'gc + Collect<'gc> + Debug + Into<Object<'gc>> + Clone + Copy {
@@ -299,7 +308,7 @@ pub trait TObject<'gc>: 'gc + Collect<'gc> + Debug + Into<Object<'gc>> + Clone +
 
     /// Purely an optimization for "array-like" access. This should return
     /// `None` when the lookup needs to be forwarded to the base or throw.
-    fn get_index_property(self, _index: usize) -> Option<Value<'gc>> {
+    fn get_index_property(self, _index: ArrayIndex) -> Option<Value<'gc>> {
         None
     }
 
@@ -352,7 +361,7 @@ pub trait TObject<'gc>: 'gc + Collect<'gc> + Debug + Into<Object<'gc>> + Clone +
     fn set_index_property(
         self,
         _activation: &mut Activation<'_, 'gc>,
-        _index: usize,
+        _index: ArrayIndex,
         _value: Value<'gc>,
     ) -> Option<Result<(), Error<'gc>>> {
         None
@@ -370,11 +379,8 @@ pub trait TObject<'gc>: 'gc + Collect<'gc> + Debug + Into<Object<'gc>> + Clone +
         arguments: FunctionArgs<'_, 'gc>,
         activation: &mut Activation<'_, 'gc>,
     ) -> Result<Value<'gc>, Error<'gc>> {
-        // Note: normally this would just call into ScriptObjectData::call_property_local
-        // but because calling into ScriptObjectData borrows it for entire duration,
-        // we run a risk of a double borrow if the inner call borrows again.
         let self_val: Value<'gc> = Value::from(self.into());
-        let result = self.base().get_property_local(multiname, activation)?;
+        let result = self.get_property_local(multiname, activation)?;
 
         result.call(activation, self_val, arguments)
     }
@@ -590,19 +596,6 @@ pub trait TObject<'gc>: 'gc + Collect<'gc> + Debug + Into<Object<'gc>> + Clone +
         base.set_local_property_is_enumerable(mc, name, is_enumerable)
     }
 
-    /// Install a bound method on an object.
-    #[no_dynamic]
-    fn install_bound_method(
-        &self,
-        mc: &Mutation<'gc>,
-        disp_id: usize,
-        function: FunctionObject<'gc>,
-    ) {
-        let base = self.base();
-
-        base.install_bound_method(mc, disp_id, function)
-    }
-
     /// Construct a parameterization of this particular type and return it.
     ///
     /// This is called specifically to parameterize generic types, of which
@@ -712,12 +705,6 @@ pub trait TObject<'gc>: 'gc + Collect<'gc> + Debug + Into<Object<'gc>> + Clone +
         base.vtable()
     }
 
-    #[no_dynamic]
-    fn get_bound_method(&self, id: usize) -> Option<FunctionObject<'gc>> {
-        let base = self.base();
-        base.get_bound_method(id)
-    }
-
     /// Get this object's class's `Class`, if it has one.
     #[no_dynamic]
     fn instance_class(&self) -> Class<'gc> {
@@ -817,6 +804,9 @@ impl<'gc> Object<'gc> {
         pub fn as_sound_transform for SoundTransformObject;
         pub fn as_style_sheet for StyleSheetObject;
         pub fn as_matrix3d_object for Matrix3DObject;
+        pub fn as_collator for CollatorObject;
+        pub fn as_worker_object for WorkerObject;
+        pub fn as_timer for TimerObject;
     }
 
     /// Unwrap this object's `Namespace`, if the object is a boxed namespace.
@@ -1026,6 +1016,8 @@ define_weak_enum! {
         MessageChannelObject(MessageChannelObjectWeak<'gc>),
         SecurityDomainObject(SecurityDomainObjectWeak<'gc>),
         Matrix3DObject(Matrix3DObjectWeak<'gc>),
+        CollatorObject(CollatorObjectWeak<'gc>),
+        TimerObject(TimerObjectWeak<'gc>),
     }
 }
 

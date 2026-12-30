@@ -500,6 +500,7 @@ pub fn do_create_text_line<'gc>(
         // `TextLine.recreateTextLine` is the caller: completely reset the
         // properties of the passed line and use it.
         line.reset_properties(activation.gc());
+        line.fallback().set_width(activation.context, width);
         line
     } else {
         // `TextLine.createTextLine` is the caller: create a new `TextLine`.
@@ -553,7 +554,7 @@ fn create_text_line<'gc>(activation: &mut Activation<'_, 'gc>, width: f64) -> Te
     // TODO should we use the caller's movie instead? Does it matter?
     let movie = activation.isolated_by_or_root();
 
-    let fallback = EditText::new_fte(activation.context, movie.clone(), 0.0, 0.0, width, 15.0);
+    let fallback = EditText::new_fte(activation.context, movie, 0.0, 0.0, width, 15.0);
     let text_line = TextLine::new(activation.context, movie, fallback);
     initialize_for_allocator(activation.context, text_line.into(), class);
 
@@ -564,8 +565,8 @@ enum HandleContentError {
     NullElementFormat,
 }
 
-fn get_spans_from_content<'gc>(
-    content: ContentElementObject<'gc>,
+fn get_spans_from_content(
+    content: ContentElementObject,
 ) -> Result<FormatSpans, HandleContentError> {
     let mut all_text = WString::new();
     let mut all_spans = Vec::new();
@@ -577,8 +578,8 @@ fn get_spans_from_content<'gc>(
     Ok(spans)
 }
 
-fn handle_content_element<'gc>(
-    content: ContentElementObject<'gc>,
+fn handle_content_element(
+    content: ContentElementObject,
     all_text: &mut WString,
     all_spans: &mut Vec<TextSpan>,
 ) -> Result<(), HandleContentError> {

@@ -366,11 +366,7 @@ impl<'gc> Stack<'gc> {
     }
 
     fn pop(&mut self, activation: &mut Activation<'_, 'gc>) -> Result<OptValue<'gc>, Error<'gc>> {
-        if self.0.is_empty() {
-            return Err(make_error_1024(activation));
-        }
-
-        Ok(self.0.pop().unwrap())
+        self.0.pop().ok_or_else(|| make_error_1024(activation))
     }
 
     pub fn pop_for_multiname(
@@ -598,11 +594,14 @@ struct Types<'gc> {
     pub namespace: Class<'gc>,
 }
 
-/// Run the type-aware optimizer pass on the ops. This optimizer pass also
-/// performs type verification, so it must be run regardless of whether the
-/// "disable AVM2 optimizer" player option is on or not. If the "disable AVM2
-// optimizer" player option is on, this method will not actually optimize the
-// resulting code.
+/// Run the type-aware optimizer pass on the ops, which performs early binding
+/// optimizations and some constant propagation optimizations.
+///
+/// This optimizer pass also performs type verification, so it must be run
+/// regardless of whether the "disable AVM2 early binding optimizations" player
+/// option is on or not. If the "disable AVM2 early binding optimizations"
+/// player option is on, this method will not run any optimizations on the
+/// resulting code.
 pub fn type_aware_optimize<'gc>(
     activation: &mut Activation<'_, 'gc>,
     method: Method<'gc>,
@@ -706,7 +705,7 @@ pub fn type_aware_optimize<'gc>(
         )?;
     }
 
-    if activation.avm2().optimizer_enabled() {
+    if activation.avm2().optimizer_settings().early_binding_enabled {
         // Now run through the ops and actually optimize them
         for (i, block) in block_list.iter().enumerate() {
             // todo: don't need to clone here
@@ -1257,7 +1256,7 @@ fn abstract_interpret_ops<'gc>(
                 if matches!(value.constant_value, Some(ConstantValue::Receiver)) && !sets_local_0 {
                     // If the value on the scope stack was the receiver, and
                     // local #0's value hasn't changed (i.e. local #0 is still
-                    // set to the reciever), we can optimize this op to a
+                    // set to the receiver), we can optimize this op to a
                     // `getlocal0`.
 
                     // NOTE: We also perform this optimization in the handling
@@ -2224,7 +2223,17 @@ fn maybe_optimize_static_call<'gc>(
 
     let declared_params = speculated_method.resolved_param_config();
 
-    if receiver.class.is_some_and(|c| c.is_final())
+    let is_static_call = receiver.class.is_some_and(|c| {
+        // The speculated method is known to be the right method if either
+        //  - the class of the receiver is final, as final classes cannot have
+        //    subclasses with different methods
+        //  - the class is a parametrized vector class, as parametrized vector
+        //    classes do not have subclasses with different methods
+
+        c.is_final() || c.param().is_some()
+    });
+
+    if is_static_call
         && let MethodKind::Native {
             native_method,
             fast_call: true,

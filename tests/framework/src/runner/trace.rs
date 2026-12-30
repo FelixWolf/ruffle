@@ -82,7 +82,7 @@ fn test(
             let right_pretty = PrettyString(expected_output);
             let comparison = Comparison::new(&left_pretty, &right_pretty);
 
-            anyhow!("{}\n\n{}\n", err, comparison)
+            anyhow!("{err}\n\n{comparison}\n")
         };
 
         if actual_output.lines().count() != expected_output.lines().count() {
@@ -93,7 +93,16 @@ fn test(
             ));
         }
 
-        for (actual, expected) in actual_output.lines().zip(expected_output.lines()) {
+        // Compiling regexes is expensive, so do it only once.
+        let number_patterns = approx.number_patterns();
+
+        for (line_number, (actual, expected)) in actual_output
+            .lines()
+            .zip(expected_output.lines())
+            .enumerate()
+        {
+            let line_number = line_number + 1;
+
             // If these are numbers, compare using approx_eq.
             if approx.bare_numbers
                 && let (Ok(actual), Ok(expected)) = (actual.parse::<f64>(), expected.parse::<f64>())
@@ -105,12 +114,13 @@ fn test(
 
                 approx
                     .compare(actual, expected)
+                    .map_err(|e| anyhow!("{e} ({line_number}:0)"))
                     .map_err(add_comparison_to_err)?;
             } else {
                 let mut found = false;
 
                 // Check each of the user-provided regexes for a match
-                for pattern in approx.number_patterns() {
+                for pattern in &number_patterns {
                     if let (Some(actual_captures), Some(expected_captures)) =
                         (pattern.captures(actual), pattern.captures(expected))
                     {
@@ -130,18 +140,26 @@ fn test(
                             .skip(1)
                             .zip(expected_captures.iter().skip(1))
                         {
+                            let actual_val =
+                                actual_val.expect("Missing capture group value for 'actual'");
+                            let expected_val =
+                                expected_val.expect("Missing capture group value for 'expected'");
                             let actual_num = actual_val
-                                .expect("Missing capture group value for 'actual'")
                                 .as_str()
                                 .parse::<f64>()
                                 .expect("Failed to parse 'actual' capture group as float");
                             let expected_num = expected_val
-                                .expect("Missing capture group value for 'expected'")
                                 .as_str()
                                 .parse::<f64>()
                                 .expect("Failed to parse 'expected' capture group as float");
                             approx
                                 .compare(actual_num, expected_num)
+                                .map_err(|e| {
+                                    anyhow!(
+                                        "{e} ({line_number}:{column})",
+                                        column = actual_val.start() + 1
+                                    )
+                                })
                                 .map_err(add_comparison_to_err)?;
                         }
                         let modified_actual = pattern.replace_all(actual, "");
@@ -192,9 +210,8 @@ fn assert_text_matches(ruffle: &str, expected: &str, expected_name: &str) -> any
         Err(anyhow!(
             "assertion failed: `(ruffle_actual == {expected_name})`\
                        \n\
-                       \n{}\
+                       \n{comparison}\
                        \n",
-            comparison
         ))
     } else {
         Ok(())

@@ -2,10 +2,10 @@
 
 use crate::avm1::activation::Activation;
 use crate::avm1::error::Error;
-use crate::avm1::globals::as_broadcaster::BroadcasterFunctions;
+use crate::avm1::globals::object::define_listeners;
 use crate::avm1::property::Attribute;
 use crate::avm1::property_decl::{DeclContext, PropertyOrder, StaticDeclarations, SystemClass};
-use crate::avm1::{ArrayBuilder, Object, Value};
+use crate::avm1::{Object, Value};
 use crate::backend::navigator::Request;
 use crate::display_object::TDisplayObject;
 use crate::loader::MovieLoaderVMData;
@@ -20,12 +20,9 @@ const PROTO_DECLS: StaticDeclarations = declare_static_properties! {
 pub fn create_class<'gc>(
     context: &mut DeclContext<'_, 'gc>,
     super_proto: Object<'gc>,
-    broadcaster_fns: BroadcasterFunctions<'gc>,
-    array_proto: Object<'gc>,
 ) -> SystemClass<'gc> {
     let class = context.class(constructor, super_proto, PropertyOrder::PrototypeFirst);
     context.define_properties_on(class.proto, PROTO_DECLS(context));
-    broadcaster_fns.initialize(context.strings, class.proto, array_proto);
     class
 }
 
@@ -34,13 +31,13 @@ fn constructor<'gc>(
     this: Object<'gc>,
     _args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
-    let listeners = ArrayBuilder::new(activation).with([this.into()]);
-    this.define_value(
-        activation.gc(),
-        istr!("_listeners"),
-        Value::Object(listeners),
-        Attribute::DONT_ENUM,
+    define_listeners(
+        activation,
+        this,
+        [this.into()],
+        Attribute::DONT_ENUM | Attribute::DONT_DELETE,
     );
+
     Ok(Value::Undefined)
 }
 

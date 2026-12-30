@@ -4,13 +4,12 @@ use crate::avm2::StageObject as Avm2StageObject;
 use crate::backend::ui::MouseCursor;
 use crate::context::RenderContext;
 use crate::context::UpdateContext;
-use crate::display_object::TInteractiveObject;
-use crate::display_object::{BoundsMode, DisplayObjectBase, DisplayObjectPtr};
+use crate::display_object::container::{ChildContainer, TDisplayObjectContainer};
+use crate::display_object::interactive::{InteractiveObjectBase, TInteractiveObject};
+use crate::display_object::{
+    BoundsMode, DisplayObject, DisplayObjectBase, DisplayObjectPtr, HitTestOptions, TDisplayObject,
+};
 use crate::events::{ClipEvent, ClipEventResult};
-use crate::prelude::*;
-
-use crate::display_object::container::ChildContainer;
-use crate::display_object::interactive::InteractiveObjectBase;
 use crate::tag_utils::SwfMovie;
 use crate::vminterface::Instantiator;
 use core::fmt;
@@ -19,7 +18,7 @@ use gc_arena::lock::{Lock, RefLock};
 use gc_arena::{Collect, Gc, GcWeak, Mutation};
 use ruffle_common::utils::HasPrefixField;
 use std::cell::{Ref, RefMut};
-use std::sync::Arc;
+use swf::{CharacterId, Point, Rectangle, Twips};
 
 use super::interactive::Avm2MousePick;
 
@@ -42,11 +41,11 @@ pub struct LoaderDisplayData<'gc> {
     base: InteractiveObjectBase<'gc>,
     container: RefLock<ChildContainer<'gc>>,
     avm2_object: Lock<Option<Avm2StageObject<'gc>>>,
-    movie: Arc<SwfMovie>,
+    movie: SwfMovie<'gc>,
 }
 
 impl<'gc> LoaderDisplay<'gc> {
-    pub fn empty(activation: &mut Activation<'_, 'gc>, movie: Arc<SwfMovie>) -> Self {
+    pub fn empty(activation: &mut Activation<'_, 'gc>, movie: SwfMovie<'gc>) -> Self {
         let obj = LoaderDisplay(Gc::new(
             activation.gc(),
             LoaderDisplayData {
@@ -125,8 +124,8 @@ impl<'gc> TDisplayObject<'gc> for LoaderDisplay<'gc> {
         self.set_default_instance_name(context);
     }
 
-    fn movie(self) -> Arc<SwfMovie> {
-        self.0.movie.clone()
+    fn movie(self) -> SwfMovie<'gc> {
+        self.0.movie
     }
 
     fn on_parent_removed(self, context: &mut UpdateContext<'gc>) {
@@ -174,6 +173,10 @@ impl<'gc> TInteractiveObject<'gc> for LoaderDisplay<'gc> {
         options.set(HitTestOptions::SKIP_MASK, self.maskee().is_none());
 
         if self.visible() {
+            if !self.global_in_scroll_rect(point) {
+                return Avm2MousePick::Miss;
+            }
+
             // A loader has at most one child.
             if let Some(child) = self.iter_render_list().next() {
                 if let Some(int) = child.as_interactive() {
