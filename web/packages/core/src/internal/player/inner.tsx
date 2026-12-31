@@ -194,6 +194,11 @@ export class InnerPlayer {
     // Set when the tab is hidden, cleared when it becomes visible again or the player is destroyed.
     private backgroundWorker: Worker | null;
 
+    // Checks whether the browser still gives us animation frames, while there's an instance.
+    private frameWatchdog: ReturnType<typeof setInterval> | null;
+    // Whether we're ticking in the background because frames stopped while the tab is visible.
+    private framesStalled: boolean;
+
     metadata: MovieMetadata | null;
     _readyState: ReadyState;
 
@@ -328,6 +333,8 @@ export class InnerPlayer {
 
         this.lastActivePlayingState = false;
         this.backgroundWorker = null;
+        this.frameWatchdog = null;
+        this.framesStalled = false;
         this.setupTabVisibilityHandling();
     }
 
@@ -475,6 +482,8 @@ export class InnerPlayer {
             const mode =
                 this.loadedConfig?.backgroundExecutionMode ??
                 BackgroundExecutionMode.None;
+            // From here on the visibility decides how we tick, until frames stall again.
+            this.framesStalled = false;
             if (document.hidden) {
                 this.lastActivePlayingState = this.instance.is_playing();
                 if (mode === BackgroundExecutionMode.MainThread) {
@@ -500,9 +509,59 @@ export class InnerPlayer {
     }
 
     /**
-     * Starts a background tick loop while the tab is hidden.
+     * Keeps ticking when the browser stops giving us animation frames without hiding the tab.
+     * Chromium does this on Wayland when its window is minimized or on another virtual desktop.
+     * Only used with {@link BackgroundExecutionMode.MainThread}.
+     */
+    private startFrameWatchdog(): void {
+        this.stopFrameWatchdog();
+        if (
+            this.loadedConfig?.backgroundExecutionMode !==
+            BackgroundExecutionMode.MainThread
+        ) {
+            return;
+        }
+
+        let framePending = false;
+        const watchdog = setInterval(() => {
+            if (document.hidden) {
+                return; // The visibilitychange listener takes care of this.
+            }
+            if (!framePending) {
+                framePending = true;
+                requestAnimationFrame(() => {
+                    framePending = false;
+                    if (this.frameWatchdog === watchdog && this.framesStalled) {
+                        this.framesStalled = false;
+                        this.stopBackgroundTick();
+                        this.instance?.restart_animation_loop();
+                    }
+                });
+            } else if (!this.framesStalled && this.instance?.is_playing()) {
+                // The frame we asked for last time still hasn't come.
+                this.framesStalled = true;
+                this.instance.enable_background_tick_mode();
+                this.startBackgroundTick();
+            }
+        }, 1000);
+        this.frameWatchdog = watchdog;
+    }
+
+    private stopFrameWatchdog(): void {
+        if (this.frameWatchdog !== null) {
+            clearInterval(this.frameWatchdog);
+            this.frameWatchdog = null;
+        }
+        this.framesStalled = false;
+    }
+
+    /**
+     * Starts a background tick loop while the tab is hidden, or gets no animation frames.
      */
     private startBackgroundTick(): void {
+        // We may already be ticking, if frames stalled before the tab was hidden.
+        this.stopBackgroundTick();
+
         const intervalMs = 1000 / (this.metadata?.frameRate || 24);
 
         // intervalMs is always a number (dividing 1000 by anything yields a number
@@ -742,6 +801,8 @@ export class InnerPlayer {
             throw e;
         });
 
+        this.startFrameWatchdog();
+
         this.rendererDebugInfo = this.instance!.renderer_debug_info();
 
         if (this.rendererDebugInfo.includes("Adapter Device Type: Cpu")) {
@@ -852,6 +913,7 @@ export class InnerPlayer {
      */
     destroy(): void {
         if (this.instance) {
+            this.stopFrameWatchdog();
             this.stopBackgroundTick();
             this.instance.destroy();
             this.instance = null;
