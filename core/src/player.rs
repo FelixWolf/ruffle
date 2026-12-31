@@ -868,6 +868,11 @@ impl Player {
                 if let Ok(Value::Object(_)) = obj.get(istr!("menu"), &mut activation) {
                     return Some(display_obj);
                 }
+            } else if display_obj
+                .as_interactive()
+                .is_some_and(|obj| obj.context_menu().as_object().is_some())
+            {
+                return Some(display_obj);
             }
 
             picked_obj = display_obj.parent();
