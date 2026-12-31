@@ -2679,7 +2679,7 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
 
     fn render_self(self, context: &mut RenderContext<'_, 'gc>) {
         if let Some(drawing) = self.drawing() {
-            drawing.render(context);
+            drawing.render_for(self.into(), context);
         }
         self.render_children(context);
     }
@@ -2743,7 +2743,7 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
 
             let point = local_matrix * point;
             if let Some(drawing) = self.drawing()
-                && drawing.hit_test(point, &local_matrix)
+                && drawing.hit_test_for(self.into(), point, &local_matrix)
             {
                 return true;
             }

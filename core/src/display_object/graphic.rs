@@ -4,7 +4,10 @@ use crate::avm2::{
     StageObject as Avm2StageObject,
 };
 use crate::context::{RenderContext, UpdateContext};
-use crate::display_object::{BoundsMode, DisplayObjectBase, HitTestOptions, TDisplayObject};
+use crate::display_object::scale9::Scale9;
+use crate::display_object::{
+    BoundsMode, DisplayObject, DisplayObjectBase, HitTestOptions, TDisplayObject,
+};
 use crate::drawing::Drawing;
 use crate::library::MovieLibrarySource;
 use crate::tag_utils::SwfMovie;
@@ -17,6 +20,8 @@ use gc_arena::{Collect, Gc, Mutation};
 use ruffle_common::utils::HasPrefixField;
 use ruffle_render::backend::ShapeHandle;
 use ruffle_render::commands::CommandHandler;
+use ruffle_render::matrix::Matrix;
+use ruffle_render::shape_utils::DistilledShape;
 use std::cell::{OnceCell, RefCell, RefMut};
 use swf::{CharacterId, Point, Rectangle, Twips};
 
@@ -43,6 +48,9 @@ pub struct GraphicData<'gc> {
     /// This is lazily allocated on demand, to make `GraphicData` smaller in the common case.
     #[collect(require_static)]
     drawing: OnceCell<Box<RefCell<Drawing>>>,
+    /// The shape as it was last drawn with 9-slice scaling, and the scale it was tessellated at.
+    #[collect(require_static)]
+    sliced_handle: RefCell<Option<Box<(Scale9, f32, ShapeHandle)>>>,
 }
 
 impl<'gc> Graphic<'gc> {
@@ -69,6 +77,7 @@ impl<'gc> Graphic<'gc> {
                 class: Lock::new(None),
                 avm2_object: Lock::new(None),
                 drawing: OnceCell::new(),
+                sliced_handle: RefCell::new(None),
             },
         ))
     }
@@ -103,6 +112,7 @@ impl<'gc> Graphic<'gc> {
                 class: Lock::new(None),
                 avm2_object: Lock::new(None),
                 drawing: OnceCell::new(),
+                sliced_handle: RefCell::new(None),
             },
         ))
     }
@@ -168,6 +178,55 @@ impl<'gc> Graphic<'gc> {
 
         new_handle
     }
+
+    /// Draws the shape using the scaling grid of the object it's in.
+    /// Returns whether there was one to use.
+    fn render_sliced(self, context: &mut RenderContext<'_, 'gc>) -> bool {
+        let Some((owner, scale9)) = Scale9::for_static_shape(self.into()) else {
+            return false;
+        };
+        if context
+            .untransformed_root
+            .is_some_and(|root| DisplayObject::ptr_eq(root, owner))
+        {
+            return false;
+        }
+
+        let mut transform = context.transform_stack.transform();
+        transform.matrix = scale9.render_matrix(transform.matrix);
+        let scale = tessellation_scale(&transform.matrix);
+
+        let cached = match self.0.sliced_handle.borrow().as_deref() {
+            Some((cached, cached_scale, handle)) if *cached == scale9 && *cached_scale == scale => {
+                Some(handle.clone())
+            }
+            _ => None,
+        };
+        let handle = cached.unwrap_or_else(|| {
+            let shared = self.0.shared.get();
+            let library = context
+                .library
+                .library_for_movie(shared.movie)
+                .expect("Graphic's movie has a library");
+            let handle = context.renderer.register_shape_with_scale(
+                scale9.slice(DistilledShape::from(&shared.shape)),
+                &MovieLibrarySource { library },
+                scale,
+            );
+            *self.0.sliced_handle.borrow_mut() = Some(Box::new((scale9, scale, handle.clone())));
+            handle
+        });
+
+        context.commands.render_shape(handle, transform);
+        true
+    }
+}
+
+/// The scale to tessellate a shape at if it's drawn with the given matrix.
+fn tessellation_scale(matrix: &Matrix) -> f32 {
+    let scale_x = f32::abs(matrix.a + matrix.c);
+    let scale_y = f32::abs(matrix.b + matrix.d);
+    ((scale_x * scale_x + scale_y * scale_y) / 2.0).sqrt()
 }
 
 impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
@@ -230,6 +289,7 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
             .get_graphic(id)
         {
             self.set_shared(context.gc(), new_graphic.0.shared.get());
+            self.0.sliced_handle.take();
         } else {
             tracing::warn!("PlaceObject: expected Graphic at character ID {}", id);
         }
@@ -247,16 +307,17 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
         }
 
         if let Some(drawing) = self.0.drawing.get() {
-            drawing.borrow().render(context);
+            drawing.borrow().render_for(self.into(), context);
         } else if !self.0.shared.get().shape.shape.is_empty() {
+            if self.render_sliced(context) {
+                return;
+            }
+
             let transform = context.transform_stack.transform();
 
             // Calculate the current scale from the transform, to determine if
             // we can reuse a cached tessellation or need to retessellate.
-            let matrix = &transform.matrix;
-            let scale_x = f32::abs(matrix.a + matrix.c);
-            let scale_y = f32::abs(matrix.b + matrix.d);
-            let current_scale = ((scale_x * scale_x + scale_y * scale_y) / 2.0).sqrt();
+            let current_scale = tessellation_scale(&transform.matrix);
 
             let handle = self.get_or_retessellate_handle(context, current_scale);
 
@@ -279,10 +340,17 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
             };
             let point = local_matrix * point;
             if let Some(drawing) = self.0.drawing.get() {
-                if drawing.borrow().hit_test(point, &local_matrix) {
+                if drawing
+                    .borrow()
+                    .hit_test_for(self.into(), point, &local_matrix)
+                {
                     return true;
                 }
             } else {
+                let point = match Scale9::for_static_shape(self.into()) {
+                    Some((_, scale9)) => scale9.unslice(point),
+                    None => point,
+                };
                 let shape = &self.0.shared.get().shape;
                 return ruffle_render::shape_utils::shape_hit_test(shape, point, &local_matrix);
             }

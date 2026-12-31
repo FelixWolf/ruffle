@@ -39,6 +39,7 @@ mod interactive;
 mod loader_display;
 mod morph_shape;
 mod movie_clip;
+mod scale9;
 mod stage;
 mod text;
 mod text_line;
@@ -66,6 +67,7 @@ use ruffle_render::backend::{BitmapCacheEntry, RenderBackend};
 use ruffle_render::bitmap::{BitmapInfo, PixelSnapping};
 use ruffle_render::commands::{CommandHandler, CommandList, RenderBlendMode};
 use ruffle_render::filters::Filter;
+pub use scale9::Scale9;
 pub use stage::{Stage, StageAlign, StageDisplayState, StageScaleMode, WindowMode};
 pub use text::{Text, TextSnapshot};
 pub use text_line::TextLine;
@@ -1083,6 +1085,7 @@ pub fn render_base<'gc>(
                 is_offscreen: true,
                 use_bitmap_cache: true,
                 stage: context.stage,
+                untransformed_root: context.untransformed_root,
                 player_runtime: context.player_runtime,
             };
             this.render_self(&mut offscreen_context);
@@ -2072,6 +2075,7 @@ pub trait TDisplayObject<'gc>:
     #[no_dynamic]
     fn set_scaling_grid(self, rect: Rectangle<Twips>) {
         self.base().scaling_grid.set(rect);
+        self.invalidate_cached_bitmap();
     }
 
     #[no_dynamic]

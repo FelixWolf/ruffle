@@ -2085,6 +2085,7 @@ impl Player {
                 is_offscreen: false,
                 use_bitmap_cache: true,
                 stage,
+                untransformed_root: None,
                 player_runtime: this.player_runtime,
             };
 

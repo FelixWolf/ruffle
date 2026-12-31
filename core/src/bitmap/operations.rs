@@ -1770,6 +1770,10 @@ pub fn draw<'gc>(
         is_offscreen: true,
         use_bitmap_cache: false,
         stage: context.stage,
+        untransformed_root: match &source {
+            IBitmapDrawable::DisplayObject(object) => Some(*object),
+            IBitmapDrawable::BitmapData(_) => None,
+        },
         player_runtime: context.avm2.player_runtime,
     };
 

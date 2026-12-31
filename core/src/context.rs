@@ -608,6 +608,9 @@ pub struct RenderContext<'a, 'gc> {
     /// The current player's stage (including all loaded levels)
     pub stage: Stage<'gc>,
 
+    /// The object that `BitmapData.draw` was called with, which is drawn without its own transform.
+    pub untransformed_root: Option<DisplayObject<'gc>>,
+
     /// The runtime we're emulating (Flash Player or AIR).
     pub player_runtime: PlayerRuntime,
 }

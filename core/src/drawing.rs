@@ -1,4 +1,5 @@
 use crate::context::RenderContext;
+use crate::display_object::{DisplayObject, Scale9};
 use ruffle_render::backend::{RenderBackend, ShapeHandle};
 use ruffle_render::bitmap::{BitmapHandle, BitmapInfo, BitmapSize, BitmapSource};
 use ruffle_render::commands::CommandHandler;
@@ -6,12 +7,14 @@ use ruffle_render::shape_utils::{
     DistilledShape, DrawCommand, DrawPath, FillRule, cubic_curve_bounds, quadratic_curve_bounds,
 };
 use std::borrow::Cow;
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use swf::{FillStyle, LineStyle, Point, Rectangle, Twips};
 
 #[derive(Clone, Debug)]
 pub struct Drawing {
     render_handle: OnceCell<ShapeHandle>,
+    /// The drawing as it was last drawn with 9-slice scaling.
+    sliced_handle: RefCell<Option<Box<(Scale9, ShapeHandle)>>>,
     shape_bounds: Rectangle<Twips>,
     edge_bounds: Rectangle<Twips>,
     paths: Vec<DrawingPath>,
@@ -36,6 +39,7 @@ impl Drawing {
     pub fn new() -> Self {
         Self {
             render_handle: OnceCell::new(),
+            sliced_handle: RefCell::new(None),
             shape_bounds: Default::default(),
             edge_bounds: Default::default(),
             paths: Vec::new(),
@@ -53,6 +57,7 @@ impl Drawing {
     fn mark_dirty(&mut self) {
         self.is_empty = false;
         self.render_handle.take();
+        self.sliced_handle.take();
     }
 
     /// Set fill style and reset fill rule to default.
@@ -109,6 +114,7 @@ impl Drawing {
 
         // An empty drawing doesn't need to hold onto a `ShapeHandle`.
         self.render_handle.take();
+        self.sliced_handle.take();
     }
 
     pub fn set_line_style(&mut self, style: Option<LineStyle>) {
@@ -274,12 +280,58 @@ impl Drawing {
         }
     }
 
+    /// Like `render`, but uses the scaling grid of the object that this drawing belongs to.
+    pub fn render_for<'gc>(&self, owner: DisplayObject<'gc>, context: &mut RenderContext<'_, 'gc>) {
+        let is_transformed = !context
+            .untransformed_root
+            .is_some_and(|root| DisplayObject::ptr_eq(root, owner));
+        let scale9 = if !self.is_empty && is_transformed {
+            Scale9::for_drawing(owner)
+        } else {
+            None
+        };
+        let Some(scale9) = scale9 else {
+            self.render(context);
+            return;
+        };
+
+        let mut transform = context.transform_stack.transform();
+        transform.matrix = scale9.render_matrix(transform.matrix);
+
+        let cached = match self.sliced_handle.borrow().as_deref() {
+            Some((cached, handle)) if *cached == scale9 => Some(handle.clone()),
+            _ => None,
+        };
+        let handle = cached.unwrap_or_else(|| {
+            let handle = context
+                .renderer
+                .register_shape(scale9.slice(self.distill()), self);
+            *self.sliced_handle.borrow_mut() = Some(Box::new((scale9, handle.clone())));
+            handle
+        });
+        context.commands.render_shape(handle, transform);
+    }
+
     pub fn self_bounds(&self, include_strokes: bool) -> Rectangle<Twips> {
         if include_strokes {
             self.shape_bounds
         } else {
             self.edge_bounds
         }
+    }
+
+    /// Like `hit_test`, but uses the scaling grid of the object that this drawing belongs to.
+    pub fn hit_test_for(
+        &self,
+        owner: DisplayObject<'_>,
+        point: Point<Twips>,
+        local_matrix: &ruffle_render::matrix::Matrix,
+    ) -> bool {
+        let point = match Scale9::for_drawing(owner) {
+            Some(scale9) => scale9.unslice(point),
+            None => point,
+        };
+        self.hit_test(point, local_matrix)
     }
 
     pub fn hit_test(
