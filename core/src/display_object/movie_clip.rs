@@ -3226,7 +3226,11 @@ impl<'gc> TInteractiveObject<'gc> for MovieClip<'gc> {
                 } else if child.hit_test_shape(context, point, options)
                     && child
                         .masker()
-                        .map(|mask| mask.hit_test_shape(context, point, options))
+                        .map(|mask| {
+                            // This is about the area of the mask itself, so don't skip it.
+                            let options = options.difference(HitTestOptions::SKIP_MASK);
+                            mask.hit_test_shape(context, point, options)
+                        })
                         .unwrap_or(true)
                 {
                     if self.mouse_enabled() {

@@ -331,6 +331,10 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
         point: Point<Twips>,
         options: HitTestOptions,
     ) -> bool {
+        if options.contains(HitTestOptions::SKIP_MASK) && self.maskee().is_some() {
+            return false;
+        }
+
         // Transform point to local coordinates and test.
         if (!options.contains(HitTestOptions::SKIP_INVISIBLE) || self.visible())
             && self.world_bounds(BoundsMode::Engine).contains(point)

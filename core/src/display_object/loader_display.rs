@@ -83,6 +83,40 @@ impl<'gc> TDisplayObject<'gc> for LoaderDisplay<'gc> {
         Default::default()
     }
 
+    fn hit_test_shape(
+        self,
+        context: &mut UpdateContext<'gc>,
+        point: Point<Twips>,
+        options: HitTestOptions,
+    ) -> bool {
+        if options.contains(HitTestOptions::SKIP_INVISIBLE)
+            && !self.visible()
+            && self.maskee().is_none()
+        {
+            return false;
+        }
+
+        if options.contains(HitTestOptions::SKIP_MASK) && self.maskee().is_some() {
+            return false;
+        }
+
+        // A loader has no artwork of its own, only that of its content.
+        if options.contains(HitTestOptions::SKIP_CHILDREN)
+            || !self.world_bounds(BoundsMode::Engine).contains(point)
+        {
+            return false;
+        }
+
+        if let Some(masker) = self.masker()
+            && !masker.hit_test_shape(context, point, HitTestOptions::SKIP_INVISIBLE)
+        {
+            return false;
+        }
+
+        self.iter_render_list()
+            .any(|child| child.hit_test_shape(context, point, options))
+    }
+
     fn object1(self) -> Option<crate::avm1::Object<'gc>> {
         None
     }

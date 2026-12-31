@@ -1,0 +1,43 @@
+// empty loader
+origin
+  wrapper: bounds=false shape=false
+  loader: bounds=false shape=false
+// loaded
+on the shape
+  wrapper: bounds=true shape=true
+  loader: bounds=true shape=true
+  content: bounds=true shape=true
+in the bounds, off the shape
+  wrapper: bounds=true shape=false
+  loader: bounds=true shape=false
+  content: bounds=true shape=false
+outside the bounds
+  wrapper: bounds=false shape=false
+  loader: bounds=false shape=false
+  content: bounds=false shape=false
+// loader scaled by 2
+on the shape
+  wrapper: bounds=true shape=true
+  loader: bounds=true shape=true
+  content: bounds=true shape=true
+in the bounds, off the shape
+  wrapper: bounds=true shape=false
+  loader: bounds=true shape=false
+  content: bounds=true shape=false
+outside the bounds
+  wrapper: bounds=false shape=false
+  loader: bounds=false shape=false
+  content: bounds=false shape=false
+// loader masked by a shape
+on the shape
+  wrapper: bounds=true shape=true
+  loader: bounds=true shape=true
+  content: bounds=true shape=true
+in the bounds, off the shape
+  wrapper: bounds=true shape=false
+  loader: bounds=true shape=false
+  content: bounds=true shape=false
+outside the bounds
+  wrapper: bounds=false shape=false
+  loader: bounds=false shape=false
+  content: bounds=false shape=false
